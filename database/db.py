@@ -44,6 +44,18 @@ def get_all_clients(user_id: int) -> List[Dict]:
     ]
 
 
+def get_all_user_ids() -> list[int]:
+    """Возвращает список уникальных user_id из таблицы clients.
+
+    Нужно планировщику (APScheduler) для еженедельной проверки
+    всех пользователей, у которых есть клиенты.
+    """
+    with closing(_connect()) as conn, closing(conn.cursor()) as cur:
+        cur.execute("SELECT DISTINCT user_id FROM clients")
+        rows = cur.fetchall()
+    return [int(r[0]) for r in rows]
+
+
 def get_client_by_inn(user_id: int, inn: str) -> Optional[Dict]:
     with closing(_connect()) as conn, closing(conn.cursor()) as cur:
         cur.execute(
