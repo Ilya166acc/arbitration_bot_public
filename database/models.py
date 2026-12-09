@@ -45,6 +45,17 @@ def create_tables():
         )
     """)
 
+    # === Таблица метаданных (key/value) ===
+    # last_check_time: ISO-строка последней завершённой проверки (Europe/Moscow).
+    # Нужна, чтобы после рестарта/простоя догоняющая проверка запускалась,
+    # если последняя была давно (см. main.py).
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+
     conn.commit()
     conn.close()
     print("✅ Таблицы созданы (или уже существуют)")

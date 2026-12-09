@@ -2,14 +2,30 @@
 
 PROXY_URL хранится только в окружении/.env. В логи попадают адрес прокси и
 причина ошибки без логина, пароля и полного URL с credentials.
+
+Безопасность: если PROXY_URL задан, но некорректен, parse_proxy_url
+бросает ProxyConfigError, а не молча откатывается на прямое соединение
+(иначе бот мог бы ходить на kad.arbitr.ru напрямую с IP сервера,
+игнорируя намеренно настроенный прокси). Единственное исключение —
+ALLOW_DIRECT_CONNECTION=1 в окружении: тогда при битой конфигурации
+логируем предупреждение и возвращаем None (прямое соединение).
 """
 import logging
+import os
 from dataclasses import dataclass
 from urllib.parse import quote, unquote, urlsplit
 
 logger = logging.getLogger(__name__)
 
 SUPPORTED_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+
+
+class ProxyConfigError(ValueError):
+    """PROXY_URL задан, но некорректен — старт/работа с прокси невозможны."""
+
+
+def _allow_direct_connection() -> bool:
+    return os.getenv("ALLOW_DIRECT_CONNECTION", "").strip() == "1"
 
 
 @dataclass(frozen=True)
@@ -50,7 +66,13 @@ class ProxySettings:
 
 
 def parse_proxy_url(proxy_url: str | None) -> ProxySettings | None:
-    """Разбирает PROXY_URL; при ошибке логирует её и возвращает None (direct)."""
+    """Разбирает PROXY_URL.
+
+    - Не задан (None/пусто) -> None (прямое соединение, с предупреждением).
+    - Задан и корректен -> ProxySettings.
+    - Задан, но некорректен -> ProxyConfigError (если не задан
+      ALLOW_DIRECT_CONNECTION=1, в этом случае -> None с предупреждением).
+    """
     if not proxy_url or not proxy_url.strip():
         logger.error(
             "PROXY_URL не задан — подключаюсь к kad.arbitr.ru напрямую. "
@@ -98,12 +120,17 @@ def parse_proxy_url(proxy_url: str | None) -> ProxySettings | None:
         )
     except (ValueError, UnicodeError) as exc:
         # Не логируем исходный URL: внутри могут быть логин и пароль.
-        logger.error(
-            "Некорректный PROXY_URL (%s) — подключаюсь напрямую. "
-            "Ожидается http://USER:PASSWORD@HOST:PORT или socks5://USER:PASSWORD@HOST:PORT.",
-            exc,
+        message = (
+            f"Некорректный PROXY_URL ({exc}). "
+            "Ожидается http://USER:PASSWORD@HOST:PORT или socks5://USER:PASSWORD@HOST:PORT."
         )
-        return None
+        if _allow_direct_connection():
+            logger.warning(
+                "%s ALLOW_DIRECT_CONNECTION=1 — подключаюсь напрямую.", message
+            )
+            return None
+        logger.error("%s Бот не стартует с битой конфигурацией прокси.", message)
+        raise ProxyConfigError(message) from exc
 
 
 def redact_proxy_error(error: object, proxy_url: str | None) -> str:

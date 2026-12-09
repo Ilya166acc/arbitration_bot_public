@@ -1,4 +1,6 @@
 import asyncio
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import threading
@@ -6,18 +8,18 @@ from html import escape
 
 from aiogram.filters.command import CommandObject
 from aiogram import Bot, Router
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message
 
 from database.db import (
-    get_all_clients, 
-    add_client, 
-    delete_client, 
-    delete_client_cases, 
+    get_all_clients,
+    add_client,
+    delete_client_with_cases,
     get_client_by_inn,
     get_cases_by_client,  # <--- Добавлен недостающий импорт для /report
     get_all_user_ids,
+    set_last_check_time,
 )
 from core.loader import load_clients_from_csv
 from core.checker import check_all_clients
@@ -30,13 +32,22 @@ logger = logging.getLogger(__name__)
 # 450 секунд — запас для медленных прокси (обновление кук + обход DDoS-Guard).
 CHECK_TIMEOUT_SECONDS = int(os.getenv("CHECK_TIMEOUT_SECONDS", "450"))
 
-# Глобальная блокировка для проверок (защищает от параллельных запусков).
-_check_lock = asyncio.Lock()
+# Выделенный пул потоков для скрапинга (Playwright/браузер).
+# max_workers=2: не больше двух одновременных проверок, и «зависшие»
+# потоки Playwright не занимают дефолтный executor, которым пользуются
+# DB-операции (asyncio.to_thread) — они остаются отзывчивыми.
+_scrape_pool = ThreadPoolExecutor(max_workers=2)
 
-# Дополнительный флаг занятости. Нужен потому, что после тайм-аута поток
-# check_all_clients продолжает работу: снимает флаг только он сам, поэтому
-# новый /check не запустит второй браузер параллельно первому.
-_check_busy = threading.Event()
+# Per-user блокировки: проверка одного пользователя не блокирует
+# проверки других (раньше была одна глобальная _check_lock — один
+# медленный пользователь задерживал всех).
+_user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+# Per-user флаги занятости. Нужны потому, что после тайм-аута поток
+# check_all_clients продолжает работу: снимает флаг только он сам,
+# поэтому новый /check для ТОГО ЖЕ пользователя не запустит второй
+# браузер параллельно первому, а другие пользователи не ждут.
+_user_busy: dict[int, threading.Event] = defaultdict(threading.Event)
 
 
 def _check_in_thread(user_id: int):
@@ -44,12 +55,14 @@ def _check_in_thread(user_id: int):
 
     Снимает флаг именно поток-исполнитель (finally), поэтому исключение или
     отмена ожидания со стороны event loop не оставляют проверку «залоченной»
-    навсегда.
+    навсегда. CHECK_TIMEOUT_SECONDS передаётся в checker как дедлайн.
     """
     try:
-        return check_all_clients(user_id)
+        return check_all_clients(user_id, timeout_seconds=CHECK_TIMEOUT_SECONDS)
     finally:
-        _check_busy.clear()
+        busy = _user_busy.get(user_id)
+        if busy is not None:
+            busy.clear()
 
 
 def html_value(value: object) -> str:
@@ -288,8 +301,9 @@ async def cmd_del(message: Message, command: CommandObject):
         await message.answer(f"❌ Клиент с ИНН <code>{html_value(inn)}</code> не найден.", parse_mode="HTML")
         return
 
-    cases_deleted = await asyncio.to_thread(delete_client_cases, user_id, inn)
-    await asyncio.to_thread(delete_client, user_id, inn)
+    # Атомарное удаление клиента и его дел в одной транзакции
+    # (раньше было два отдельных DELETE — между ними мог быть сбой).
+    cases_deleted = await asyncio.to_thread(delete_client_with_cases, user_id, inn)
 
     await message.answer(
         f"🗑 Удалён клиент <b>{html_value(client['name'])}</b> (ИНН <code>{html_value(inn)}</code>)\nУдалено дел: {html_value(cases_deleted)}",
@@ -300,31 +314,34 @@ async def cmd_del(message: Message, command: CommandObject):
 @router.message(Command("check"))
 async def cmd_check(message: Message):
     user_id = message.from_user.id
+    lock = _user_locks[user_id]
+    busy = _user_busy[user_id]
 
-    # Проверка блокировки (если уже идет проверка или предыдущая ещё
-    # завершается в фоне после тайм-аута)
-    if _check_lock.locked() or _check_busy.is_set():
+    # Проверка блокировки (если уже идет проверка этого пользователя или
+    # предыдущая ещё завершается в фоне после тайм-аута)
+    if lock.locked() or busy.is_set():
         await message.answer("⏳ Проверка уже выполняется. Пожалуйста, подождите.")
         return
 
-    # Захватываем блокировку и запускаем проверку.
+    # Захватываем per-user блокировку и запускаем проверку.
     # async with гарантирует release даже при исключении/отмене — дедлока нет.
-    async with _check_lock:
-        if _check_busy.is_set():
+    async with lock:
+        if busy.is_set():
             # Пока ждали блокировку, её мог занять другой обработчик.
             await message.answer("⏳ Проверка уже выполняется. Пожалуйста, подождите.")
             return
 
-        _check_busy.set()
+        busy.set()
         await message.answer("🔍 Запускаю проверку. Это может занять несколько минут...")
 
+        loop = asyncio.get_running_loop()
         try:
             results, errors = await asyncio.wait_for(
-                asyncio.to_thread(_check_in_thread, user_id),
+                loop.run_in_executor(_scrape_pool, _check_in_thread, user_id),
                 timeout=CHECK_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
-            # Поток с Playwright может продолжать работу, поэтому _check_busy
+            # Поток с Playwright может продолжать работу, поэтому busy
             # остаётся выставленным до его фактического завершения.
             logger.warning(
                 "⏱ Проверка не уложилась в %s с и была прервана.", CHECK_TIMEOUT_SECONDS
@@ -339,14 +356,20 @@ async def cmd_check(message: Message):
         except Exception as e:
             # Поток мог вообще не запуститься — снимаем флаг, чтобы /check
             # не оказался заблокированным навсегда.
-            _check_busy.clear()
+            busy.clear()
             logger.exception("Критическая ошибка при запуске проверки")
             await message.answer(f"❌ Критическая ошибка при запуске: {html_value(e)}", parse_mode="HTML")
             return
 
-        # Если во время проверки были ошибки, выводим их
+        # Отмечаем время последней проверки для догоняющего запуска в main.py.
+        try:
+            await asyncio.to_thread(set_last_check_time)
+        except Exception:
+            logger.exception("Не удалось сохранить last_check_time")
+
+        # Если во время проверки были ошибки, выводим их (экранируем HTML).
         if errors:
-            error_text = "⚠️ Во время проверки возникли ошибки:\n" + "\n".join(errors)
+            error_text = "⚠️ Во время проверки возникли ошибки:\n" + "\n".join(html_value(e) for e in errors)
             await send_long_message(message, error_text)
 
         if not results:
@@ -363,7 +386,8 @@ async def cmd_check(message: Message):
 def format_new_cases_report(results: dict) -> str:
     """Форматирует отчёт о новых делах (общий для /check и планировщика).
 
-    Включает AI-резюме дела, если оно есть (ai_summary is not None).
+    Включает AI-резюме дела; если ai_summary is None (GigaChat был
+    недоступен, в БД сохранён NULL) — показывает «Резюме недоступно».
     """
     total_new = sum(len(cases) for cases in results.values())
     text = f"🔔 <b>Новые дела за проверку</b> (всего: {html_value(total_new)})\n\n"
@@ -378,8 +402,11 @@ def format_new_cases_report(results: dict) -> str:
                 f"    Ответчик: {html_value(case['defendant'])}\n"
                 f"    Поступило: {html_value(case['receipt_date'])}\n"
             )
-            if case.get("ai_summary") is not None:
-                text += f"    🤖 <b>Резюме ИИ:</b> {html_value(case['ai_summary'])}\n"
+            ai_summary = case.get("ai_summary")
+            if ai_summary is not None:
+                text += f"    🤖 <b>Резюме ИИ:</b> {html_value(ai_summary)}\n"
+            else:
+                text += "    🤖 <b>Резюме ИИ:</b> Резюме недоступно\n"
             text += f"    🔗 {html_value(case['url'])}\n\n"
 
     return text
@@ -390,6 +417,8 @@ async def _send_report_to_user(bot: Bot, user_id: int, text: str) -> None:
 
     Длинный текст разбивается через split_report; при ошибке разметки
     повторяет отправку без parse_mode (как send_long_message).
+    Если пользователь заблокировал бота (TelegramForbiddenError) —
+    молча пропускаем его, без ретраев и без падения планировщика.
     """
     parts = split_report(text)
     total = len(parts)
@@ -402,6 +431,11 @@ async def _send_report_to_user(bot: Bot, user_id: int, text: str) -> None:
 
         try:
             await bot.send_message(user_id, header + part, parse_mode="HTML")
+        except TelegramForbiddenError:
+            logger.info(
+                "🚫 Пользователь %s заблокировал бота — отчёт пропущен.", user_id
+            )
+            return
         except TelegramNetworkError:
             raise
         except Exception as e:
@@ -409,7 +443,13 @@ async def _send_report_to_user(bot: Bot, user_id: int, text: str) -> None:
                 "⚠️ Не удалось отправить сообщение с HTML (%s). "
                 "Повторяю без parse_mode.", e,
             )
-            await bot.send_message(user_id, header + part, parse_mode=None)
+            try:
+                await bot.send_message(user_id, header + part, parse_mode=None)
+            except TelegramForbiddenError:
+                logger.info(
+                    "🚫 Пользователь %s заблокировал бота — отчёт пропущен.", user_id
+                )
+                return
 
         if i < total:
             await asyncio.sleep(0.5)
@@ -418,76 +458,115 @@ async def _send_report_to_user(bot: Bot, user_id: int, text: str) -> None:
 async def scheduled_check(bot: Bot) -> None:
     """Еженедельная проверка всех пользователей по расписанию (APScheduler).
 
-    Логика коллизий та же, что и в /check: _check_lock не даёт запустить
-    две проверки параллельно, а _check_busy удерживается потоком-исполнителем
-    до его завершения даже после тайм-аута ожидания.
+    Логика коллизий та же, что и в /check, но per-user: _user_locks[user_id]
+    не даёт запустить две проверки одного пользователя параллельно, а
+    _user_busy[user_id] удерживается потоком-исполнителем до его
+    завершения даже после тайм-аута ожидания. Отправка сообщений
+    происходит ВНЕ блокировки: отчёты собираются в список внутри
+    `async with lock:`, а отправляются после выхода из него, чтобы
+    медленная сеть Telegram не держала лок и не блокировала /check.
     """
     user_ids = await asyncio.to_thread(get_all_user_ids)
     if not user_ids:
         logger.info("📅 Планировщик: нет пользователей с клиентами — проверка пропущена.")
         return
 
+    # Сколько проверок реально завершилось: если все пользователи были
+    # заняты (идёт /check) и ни одной проверки не было, last_check_time
+    # не обновляем, иначе догоняющий запуск отложится ещё на интервал.
+    checks_completed = 0
+
     for user_id in user_ids:
-        # Проверка блокировки (идёт ручной /check или предыдущая проверка
-        # ещё завершается в фоне после тайм-аута)
-        if _check_lock.locked() or _check_busy.is_set():
+        lock = _user_locks[user_id]
+        busy = _user_busy[user_id]
+
+        # Проверка блокировки (идёт ручной /check этого пользователя или
+        # предыдущая проверка ещё завершается в фоне после тайм-аута)
+        if lock.locked() or busy.is_set():
             logger.info(
                 "📅 Планировщик: проверка уже выполняется, user_id=%s пропущен.",
                 user_id,
             )
             continue
 
-        async with _check_lock:
-            if _check_busy.is_set():
+        reports: list[str] = []
+        completed = False
+        async with lock:
+            if busy.is_set():
                 # Пока ждали блокировку, её мог занять другой обработчик.
                 continue
 
-            _check_busy.set()
+            busy.set()
             logger.info("📅 Планировщик: запускаю проверку для user_id=%s", user_id)
 
+            loop = asyncio.get_running_loop()
             try:
                 results, errors = await asyncio.wait_for(
-                    asyncio.to_thread(_check_in_thread, user_id),
+                    loop.run_in_executor(_scrape_pool, _check_in_thread, user_id),
                     timeout=CHECK_TIMEOUT_SECONDS,
                 )
             except asyncio.TimeoutError:
-                # Поток с Playwright продолжает работу — _check_busy остаётся
-                # выставленным, поэтому следующих пользователей не трогаем.
+                # Поток с Playwright продолжает работу — busy остаётся
+                # выставленным до его завершения.
                 logger.warning(
                     "⏱ Планировщик: проверка user_id=%s не уложилась в %s с.",
                     user_id, CHECK_TIMEOUT_SECONDS,
                 )
                 continue
             except Exception:
-                _check_busy.clear()
+                busy.clear()
                 logger.exception(
                     "❌ Планировщик: ошибка проверки для user_id=%s", user_id
                 )
                 continue
 
-            # Сбой отправки одному пользователю не должен прерывать
-            # проверку и отправку отчётов остальным.
+            completed = True
+
+            # Собираем отчёты внутри блокировки, отправляем — снаружи.
+            if errors:
+                error_text = (
+                    "⚠️ Во время проверки возникли ошибки:\n"
+                    + "\n".join(html_value(e) for e in errors)
+                )
+                reports.append(error_text)
+
+            if not results:
+                if not errors:
+                    reports.append("✅ Проверка завершена. Новых дел не найдено.")
+            else:
+                reports.append(format_new_cases_report(results))
+
+        if completed:
+            checks_completed += 1
+
+        # Вне блокировки: отправка не держит per-user лок.
+        # Сбой отправки одному пользователю не должен прерывать
+        # проверку и отправку отчётов остальным.
+        for report_text in reports:
             try:
-                if errors:
-                    error_text = (
-                        "⚠️ Во время проверки возникли ошибки:\n"
-                        + "\n".join(errors)
-                    )
-                    await _send_report_to_user(bot, user_id, error_text)
-
-                if not results:
-                    if not errors:
-                        await _send_report_to_user(
-                            bot, user_id,
-                            "✅ Проверка завершена. Новых дел не найдено.",
-                        )
-                    continue
-
-                await _send_report_to_user(bot, user_id, format_new_cases_report(results))
+                await _send_report_to_user(bot, user_id, report_text)
+            except TelegramForbiddenError:
+                logger.info(
+                    "🚫 Планировщик: пользователь %s заблокировал бота — пропущен.",
+                    user_id,
+                )
+                break
             except Exception:
                 logger.exception(
                     "❌ Планировщик: не удалось отправить отчёт user_id=%s", user_id
                 )
+
+    # Отмечаем время последней проверки для догоняющего запуска в main.py.
+    # Если ни одна проверка не завершилась (все были заняты), не трогаем
+    # last_check_time — иначе догоняющий запуск отложится на интервал.
+    if not checks_completed:
+        logger.info("📅 Планировщик: ни одна проверка не выполнена — last_check_time не обновляю.")
+        return
+
+    try:
+        await asyncio.to_thread(set_last_check_time)
+    except Exception:
+        logger.exception("Не удалось сохранить last_check_time")
 
 
 @router.message(Command("report"))
@@ -514,8 +593,13 @@ async def cmd_report(message: Message):
                     f"  • Дело № {html_value(case['case_number'])}\n"
                     f"    Суд: {html_value(case['court'])}\n"
                     f"    Поступило: {html_value(case['receipt_date'])}\n"
-                    f"    🔗 {html_value(case['url'])}\n\n"
                 )
+                ai_summary = case.get("ai_summary")
+                if ai_summary is not None:
+                    text += f"    🤖 <b>Резюме ИИ:</b> {html_value(ai_summary)}\n"
+                else:
+                    text += "    🤖 <b>Резюме ИИ:</b> Резюме недоступно\n"
+                text += f"    🔗 {html_value(case['url'])}\n\n"
 
     if not has_cases:
         await message.answer("В базе пока нет сохранённых дел. Запустите /check, чтобы найти их.")

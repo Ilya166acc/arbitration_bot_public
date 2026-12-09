@@ -1,6 +1,8 @@
 """Offline regression tests; no Telegram, browser or KAD access required."""
 import ast
 import asyncio
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from html import escape
 import json
@@ -12,6 +14,7 @@ from pathlib import Path
 import platform
 import random
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -98,9 +101,10 @@ class SecurityFixTests(unittest.TestCase):
             self.assertFalse(os.path.exists(path + '.tmp'))
 
     def test_checker_nullable_fields_and_client_delay(self):
-        clock = Mock()
+        clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock())
         add_case = Mock(return_value=True)
         ns = functions('core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+                       DEFAULT_CHECK_TIMEOUT_SECONDS=450,
                        get_all_clients=lambda _: [dict(inn='1', name='A'), dict(inn='2', name='B')],
                        fetch_cases_by_inn=lambda *a, **kw: [dict(caseNumber='X', plaintiffs=None, respondents=None)],
                        case_exists=lambda *a: False, add_case=add_case, time=clock,
@@ -112,6 +116,79 @@ class SecurityFixTests(unittest.TestCase):
         self.assertEqual(results['A'][0]['receipt_date'], '—')
         self.assertEqual(results['A'][0]['plaintiff'], '')
         clock.sleep.assert_called_once()
+
+    def test_checker_saves_null_ai_summary_when_gigachat_unavailable(self):
+        clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock())
+        add_case = Mock(return_value=True)
+        ns = functions('core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+                       DEFAULT_CHECK_TIMEOUT_SECONDS=450,
+                       get_all_clients=lambda _: [dict(inn='1', name='A')],
+                       fetch_cases_by_inn=lambda *a, **kw: [dict(caseNumber='X')],
+                       case_exists=lambda *a: False, add_case=add_case, time=clock,
+                       get_ai_summary=lambda *a, **kw: None,
+                       random=random, logger=logging.getLogger(__name__), CookieExpiredError=RuntimeError)
+
+        results, errors = ns['check_all_clients'](1)
+
+        self.assertFalse(errors)
+        self.assertIsNone(add_case.call_args.args[1]['ai_summary'])  # в БД уйдёт NULL
+        self.assertIsNone(results['A'][0]['ai_summary'])
+
+    def test_checker_continues_when_database_error_occurred(self):
+        clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock())
+        add_case = Mock(return_value=True)
+        ns = functions('core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+                       DEFAULT_CHECK_TIMEOUT_SECONDS=450,
+                       sqlite3=sqlite3,
+                       get_all_clients=lambda _: [dict(inn='1', name='A')],
+                       fetch_cases_by_inn=lambda *a, **kw: [dict(caseNumber='X'), dict(caseNumber='Y')],
+                       case_exists=lambda *a: False,
+                       add_case=add_case, time=clock,
+                       get_ai_summary=lambda *a, **kw: None,
+                       random=random, logger=logging.getLogger(__name__), CookieExpiredError=RuntimeError)
+
+        def flaky_add(user_id, case_data):
+            if case_data['case_number'] == 'X':
+                raise sqlite3.OperationalError('database is locked')
+            return True
+
+        ns['add_case'] = flaky_add
+        results, errors = ns['check_all_clients'](1)
+
+        self.assertTrue(any('Ошибка БД' in error for error in errors))
+        self.assertEqual([case['case_number'] for case in results['A']], ['Y'])
+
+    def test_checker_stops_at_deadline(self):
+        # deadline считается от первого monotonic(); второй клиент
+        # проверяется уже после истечения бюджета времени.
+        ticks = iter([0.0, 0.0, 1000.0])
+        fetch = Mock(return_value=[])
+        ns = functions('core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+                       DEFAULT_CHECK_TIMEOUT_SECONDS=450,
+                       sqlite3=sqlite3,
+                       get_all_clients=lambda _: [dict(inn='1', name='A'), dict(inn='2', name='B')],
+                       fetch_cases_by_inn=fetch,
+                       case_exists=lambda *a: False, add_case=Mock(return_value=True),
+                       time=SimpleNamespace(monotonic=lambda: next(ticks), sleep=Mock()),
+                       get_ai_summary=lambda *a, **kw: None,
+                       random=random, logger=logging.getLogger(__name__), CookieExpiredError=RuntimeError)
+
+        results, errors = ns['check_all_clients'](1, timeout_seconds=60)
+
+        self.assertEqual(results, {})
+        self.assertEqual(fetch.call_count, 1)  # второго клиента не начинаем
+        self.assertTrue(any('тайм-аут' in error for error in errors))
+
+    def test_checker_client_limit_defaults_to_twenty(self):
+        tree = ast.parse((ROOT / 'core/checker.py').read_text())
+        check = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == 'check_all_clients'
+        )
+        defaults = {arg.arg: default for arg, default in
+                    zip(check.args.args[-len(check.args.defaults):], check.args.defaults)}
+        self.assertEqual(ast.literal_eval(defaults['max_clients']), 20)
+        self.assertIn('timeout_seconds', defaults)
 
 
 class ReliabilityTests(unittest.TestCase):
@@ -421,10 +498,11 @@ class ReliabilityTests(unittest.TestCase):
     # ---------- Проверка клиентов ----------
 
     def test_checker_aborts_on_cookie_refresh_timeout(self):
-        clock = Mock()
+        clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock())
         fetch = Mock(side_effect=TimeoutError('куки не обновились за 60 с'))
         ns = functions(
             'core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+            DEFAULT_CHECK_TIMEOUT_SECONDS=450,
             get_all_clients=lambda _: [dict(inn='1', name='A'), dict(inn='2', name='B')],
             fetch_cases_by_inn=fetch,
             case_exists=lambda *a: False,
@@ -444,24 +522,30 @@ class ReliabilityTests(unittest.TestCase):
     def test_cmd_check_timeout_reports_and_releases_lock(self):
         gate = threading.Event()
 
-        def hanging_check(user_id):
+        def hanging_check(user_id, timeout_seconds=None):
             gate.wait(30)  # «зависшая» проверка: снимаем вручную в конце теста
             return {}, []
 
-        check_lock = asyncio.Lock()
-        busy = threading.Event()
+        locks = defaultdict(asyncio.Lock)
+        busy_flags = defaultdict(threading.Event)
+        pool = ThreadPoolExecutor(max_workers=2)
         ns = functions(
             'bot/handlers.py', {'cmd_check', '_check_in_thread'},
             Message=object,
             asyncio=asyncio,
             logger=logging.getLogger(__name__),
-            _check_lock=check_lock,
-            _check_busy=busy,
+            _user_locks=locks,
+            _user_busy=busy_flags,
+            _scrape_pool=pool,
             CHECK_TIMEOUT_SECONDS=0.1,
             check_all_clients=hanging_check,
             html_value=lambda value: escape(str(value)),
             send_long_message=AsyncMock(),
+            set_last_check_time=Mock(),
+            format_new_cases_report=lambda results: 'отчёт',
         )
+        check_lock = locks[1]
+        busy = busy_flags[1]
         message = SimpleNamespace(from_user=SimpleNamespace(id=1), answer=AsyncMock())
 
         def run(coro):
@@ -485,23 +569,155 @@ class ReliabilityTests(unittest.TestCase):
         self.assertIn('уже выполняется', second.answer.call_args.args[0])
 
         gate.set()
-        for _ in range(100):
-            if not busy.is_set():
-                break
-            time.sleep(0.05)
-        self.assertFalse(busy.is_set())
-        self.assertFalse(check_lock.locked())
+        try:
+            for _ in range(200):
+                if not busy.is_set():
+                    break
+                time.sleep(0.05)
+            self.assertFalse(busy.is_set())
+            self.assertFalse(check_lock.locked())
+        finally:
+            pool.shutdown(wait=True)
 
-    def test_cmd_check_runs_in_thread_with_wait_for(self):
+    def test_cmd_check_uses_dedicated_scrape_pool(self):
         tree = ast.parse((ROOT / 'bot/handlers.py').read_text())
+        pool_assign = next(
+            (node for node in tree.body if isinstance(node, ast.Assign)
+             and any(getattr(target, 'id', None) == '_scrape_pool' for target in node.targets)),
+            None,
+        )
+        self.assertIsNotNone(pool_assign, 'нужен выделенный _scrape_pool')
+        self.assertEqual(pool_assign.value.keywords[0].arg, 'max_workers')
+        self.assertEqual(ast.literal_eval(pool_assign.value.keywords[0].value), 2)
+
         cmd_check = next(
             node for node in tree.body
             if isinstance(node, ast.AsyncFunctionDef) and node.name == 'cmd_check'
         )
         source = ast.unparse(cmd_check)
+        # Скрапинг идёт в выделенный пул, а не в default executor (asyncio.to_thread).
         self.assertIn('asyncio.wait_for', source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('run_in_executor(_scrape_pool', source)
         self.assertIn('timeout=CHECK_TIMEOUT_SECONDS', source)
+        self.assertNotIn('to_thread(_check_in_thread', source)
+
+    def test_per_user_locks_and_flags(self):
+        tree = ast.parse((ROOT / 'bot/handlers.py').read_text())
+        source = ast.unparse(tree)
+        self.assertIn('_user_locks', source)
+        self.assertIn('_user_busy', source)
+        self.assertIn('defaultdict(asyncio.Lock)', source)
+        # Без глобальной «одной на всех» блокировки.
+        self.assertNotIn('_check_lock =', source)
+
+    def test_scheduled_check_sends_reports_outside_lock(self):
+        tree = ast.parse((ROOT / 'bot/handlers.py').read_text())
+        scheduled = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == 'scheduled_check'
+        )
+        sends = [
+            node for node in ast.walk(scheduled)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {'send_message', 'answer'}
+        ]
+        self.assertFalse(sends, 'отправка должна идти через _send_report_to_user вне lock')
+        source = ast.unparse(scheduled)
+        self.assertIn('_send_report_to_user', source)
+        # сохраняем отчёты в список внутри lock
+        self.assertIn('reports', source)
+
+    def test_send_report_skips_users_who_blocked_bot(self):
+        class TelegramForbiddenError(Exception):
+            pass
+
+        class TelegramNetworkError(Exception):
+            pass
+
+        calls = []
+
+        async def forbidden(user_id, text, parse_mode=None):
+            calls.append((user_id, parse_mode))
+            raise TelegramForbiddenError('bot was blocked by the user')
+
+        bot = SimpleNamespace(send_message=forbidden)
+        ns = functions(
+            'bot/handlers.py', {'_send_report_to_user'},
+            Bot=object,
+            asyncio=asyncio,
+            logger=logging.getLogger(__name__),
+            TelegramForbiddenError=TelegramForbiddenError,
+            TelegramNetworkError=TelegramNetworkError,
+            html_value=lambda value: escape(str(value)),
+            split_report=lambda text: [text],
+        )
+
+        # Не поднимает исключение и не повторяет отправку без parse_mode.
+        asyncio.run(ns['_send_report_to_user'](bot, 1, 'отчёт'))
+        self.assertEqual(calls, [(1, 'HTML')])
+
+    def test_scheduler_timezone_misfire_and_catch_up(self):
+        source = (ROOT / 'main.py').read_text()
+        self.assertIn('ZoneInfo("Europe/Moscow")', source)
+        self.assertIn('timezone=TZ', source)
+        self.assertIn('misfire_grace_time=6 * 3600', source)
+        self.assertIn('asyncio.create_task(scheduled_check(bot))', source)
+        self.assertIn('get_last_check_time', source)
+        self.assertIn('CHECK_INTERVAL_DAYS', source)
+
+    def test_proxy_config_error_blocks_startup(self):
+        from core.proxy import ProxyConfigError as RealProxyConfigError
+        source = (ROOT / 'main.py').read_text()
+        self.assertIn('ProxyConfigError', source)
+        self.assertIn('ALLOW_DIRECT_CONNECTION', source)
+        self.assertTrue(issubclass(RealProxyConfigError, Exception))
+
+    def test_db_retry_and_atomic_delete(self):
+        source = (ROOT / 'database/db.py').read_text()
+        self.assertIn('def _retry(', source)
+        self.assertIn('_RETRY_ATTEMPTS', source)
+        self.assertIn('busy_timeout', source)
+
+        tree = ast.parse(source)
+        delete = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == 'delete_client_with_cases'
+        )
+        delete_source = ast.unparse(delete)
+        self.assertIn('DELETE FROM cases', delete_source)
+        self.assertIn('DELETE FROM clients', delete_source)
+        # Одна транзакция: BEGIN ... commit(), откат при ошибке.
+        self.assertIn('BEGIN', delete_source)
+        self.assertIn('conn.commit()', delete_source)
+        self.assertIn('conn.rollback()', delete_source)
+
+    def test_meta_table_and_last_check_helpers(self):
+        models = (ROOT / 'database/models.py').read_text()
+        self.assertIn('meta', models)
+        self.assertIn('CREATE TABLE IF NOT EXISTS meta', models)
+        self.assertIn('TEXT PRIMARY KEY', models)
+        db_source = (ROOT / 'database/db.py').read_text()
+        self.assertIn('def get_last_check_time()', db_source)
+        self.assertIn('def set_last_check_time(', db_source)
+
+    def test_gigachat_singleton_and_ssl_verification(self):
+        source = (ROOT / 'core/ai_summarizer.py').read_text()
+        self.assertIn('_gigachat_client', source)
+        self.assertIn('os.getenv("GIGACHAT_CA_BUNDLE", True)', source)
+        tree = ast.parse(source)
+        ssl_values = [
+            ast.unparse(kw.value) for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and any(isinstance(kw, ast.keyword) and kw.arg == 'verify_ssl_certs'
+                    for kw in node.keywords)
+            for kw in node.keywords if kw.arg == 'verify_ssl_certs'
+        ]
+        self.assertTrue(ssl_values, 'GigaChat должен получать verify_ssl_certs')
+        self.assertNotIn('False', ssl_values, 'SSL нельзя отключать молча')
+        cases = (ROOT / 'enricher/services/cases.py').read_text()
+        self.assertNotIn('else False', cases)
+        self.assertIn('SSL_VERIFY: bool | str = KAD_CA_BUNDLE if KAD_CA_BUNDLE else True', cases)
 
     # ---------- Запросы к сайту суда ----------
 
@@ -523,7 +739,7 @@ class ReliabilityTests(unittest.TestCase):
         verify_kw = next((kw for kw in posts[0].keywords if kw.arg == 'verify'), None)
         self.assertIsNotNone(verify_kw, 'fetch_cases_html должен явно передавать verify')
         self.assertIn('KAD_CA_BUNDLE', source)
-        self.assertIn('SSL_VERIFY: bool | str = KAD_CA_BUNDLE if KAD_CA_BUNDLE else False', source)
+        self.assertIn('SSL_VERIFY: bool | str = KAD_CA_BUNDLE if KAD_CA_BUNDLE else True', source)
         self.assertIn('urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)', source)
         self.assertIn('Retry(', source)
         self.assertIn('status_forcelist=RETRY_STATUSES', source)
