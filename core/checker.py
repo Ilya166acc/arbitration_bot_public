@@ -5,6 +5,7 @@ from typing import List, Dict
 
 from database.db import get_all_clients, case_exists, add_case
 from core.parser import fetch_cases_by_inn, CookieExpiredError
+from core.ai_summarizer import get_ai_summary
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,16 @@ def check_all_clients(user_id: int, max_clients: int = 200) -> tuple[Dict[str, L
                 "url": case.get("caseUrl"),
                 "ai_summary": None,
             }
+
+            # AI-резюме нового дела (GigaChat). При ошибке сервиса
+            # get_ai_summary вернёт строку-заглушку, а не исключение.
+            ai_summary = get_ai_summary(
+                case_data["court"],
+                case_data["plaintiff"],
+                case_data["defendant"],
+                case_data["receipt_date"],
+            )
+            case_data["ai_summary"] = ai_summary
 
             # Сохраняем в базу и добавляем в список
             if add_case(user_id, case_data):

@@ -36,6 +36,10 @@ CHECK_DAY_OF_WEEK = "mon"
 CHECK_HOUR = 9
 CHECK_MINUTE = 0
 
+# === Тайм-ауты (для медленных прокси) ===
+# Сколько секунд ждать обновления кук, прежде чем считать попытку неудачной.
+COOKIE_REFRESH_TIMEOUT = int(os.getenv("COOKIE_REFRESH_TIMEOUT", "120"))
+
 # === GigaChat ===
 GIGACHAT_MODEL = "GigaChat"  # Lite-версия, бесплатная
 GIGACHAT_TEMPERATURE = 0.1    # Чем ниже — тем строже и предсказуемее

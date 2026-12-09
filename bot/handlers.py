@@ -5,7 +5,7 @@ import threading
 from html import escape
 
 from aiogram.filters.command import CommandObject
-from aiogram import Router
+from aiogram import Bot, Router
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message
@@ -16,7 +16,8 @@ from database.db import (
     delete_client, 
     delete_client_cases, 
     get_client_by_inn,
-    get_cases_by_client  # <--- Добавлен недостающий импорт для /report
+    get_cases_by_client,  # <--- Добавлен недостающий импорт для /report
+    get_all_user_ids,
 )
 from core.loader import load_clients_from_csv
 from core.checker import check_all_clients
@@ -26,7 +27,8 @@ logger = logging.getLogger(__name__)
 # Максимальное время на одну проверку. asyncio.wait_for не умеет убивать
 # поток с Playwright, но он гарантирует, что бот перестанет ждать и
 # ответит пользователю, а не зависнет на часы.
-CHECK_TIMEOUT_SECONDS = int(os.getenv("CHECK_TIMEOUT_SECONDS", "300"))
+# 450 секунд — запас для медленных прокси (обновление кук + обход DDoS-Guard).
+CHECK_TIMEOUT_SECONDS = int(os.getenv("CHECK_TIMEOUT_SECONDS", "450"))
 
 # Глобальная блокировка для проверок (защищает от параллельных запусков).
 _check_lock = asyncio.Lock()
@@ -353,22 +355,139 @@ async def cmd_check(message: Message):
             return
 
         # Формируем отчет
-        total_new = sum(len(cases) for cases in results.values())
-        text = f"🔔 <b>Новые дела за проверку</b> (всего: {html_value(total_new)})\n\n"
-
-        for client_name, cases in results.items():
-            text += f"👤 <b>{html_value(client_name)}</b>\n"
-            for case in cases:
-                text += (
-                    f"  • Дело № {html_value(case['case_number'])}\n"
-                    f"    Суд: {html_value(case['court'])}\n"
-                    f"    Истец: {html_value(case['plaintiff'])}\n"
-                    f"    Ответчик: {html_value(case['defendant'])}\n"
-                    f"    Поступило: {html_value(case['receipt_date'])}\n"
-                    f"    🔗 {html_value(case['url'])}\n\n"
-                )
+        text = format_new_cases_report(results)
 
         await send_long_message(message, text)
+
+
+def format_new_cases_report(results: dict) -> str:
+    """Форматирует отчёт о новых делах (общий для /check и планировщика).
+
+    Включает AI-резюме дела, если оно есть (ai_summary is not None).
+    """
+    total_new = sum(len(cases) for cases in results.values())
+    text = f"🔔 <b>Новые дела за проверку</b> (всего: {html_value(total_new)})\n\n"
+
+    for client_name, cases in results.items():
+        text += f"👤 <b>{html_value(client_name)}</b>\n"
+        for case in cases:
+            text += (
+                f"  • Дело № {html_value(case['case_number'])}\n"
+                f"    Суд: {html_value(case['court'])}\n"
+                f"    Истец: {html_value(case['plaintiff'])}\n"
+                f"    Ответчик: {html_value(case['defendant'])}\n"
+                f"    Поступило: {html_value(case['receipt_date'])}\n"
+            )
+            if case.get("ai_summary") is not None:
+                text += f"    🤖 <b>Резюме ИИ:</b> {html_value(case['ai_summary'])}\n"
+            text += f"    🔗 {html_value(case['url'])}\n\n"
+
+    return text
+
+
+async def _send_report_to_user(bot: Bot, user_id: int, text: str) -> None:
+    """Отправляет отчёт пользователю через bot.send_message.
+
+    Длинный текст разбивается через split_report; при ошибке разметки
+    повторяет отправку без parse_mode (как send_long_message).
+    """
+    parts = split_report(text)
+    total = len(parts)
+
+    for i, part in enumerate(parts, start=1):
+        if total > 1:
+            header = f"📄 <b>Часть {html_value(i)}/{html_value(total)}</b>\n\n"
+        else:
+            header = ""
+
+        try:
+            await bot.send_message(user_id, header + part, parse_mode="HTML")
+        except TelegramNetworkError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "⚠️ Не удалось отправить сообщение с HTML (%s). "
+                "Повторяю без parse_mode.", e,
+            )
+            await bot.send_message(user_id, header + part, parse_mode=None)
+
+        if i < total:
+            await asyncio.sleep(0.5)
+
+
+async def scheduled_check(bot: Bot) -> None:
+    """Еженедельная проверка всех пользователей по расписанию (APScheduler).
+
+    Логика коллизий та же, что и в /check: _check_lock не даёт запустить
+    две проверки параллельно, а _check_busy удерживается потоком-исполнителем
+    до его завершения даже после тайм-аута ожидания.
+    """
+    user_ids = await asyncio.to_thread(get_all_user_ids)
+    if not user_ids:
+        logger.info("📅 Планировщик: нет пользователей с клиентами — проверка пропущена.")
+        return
+
+    for user_id in user_ids:
+        # Проверка блокировки (идёт ручной /check или предыдущая проверка
+        # ещё завершается в фоне после тайм-аута)
+        if _check_lock.locked() or _check_busy.is_set():
+            logger.info(
+                "📅 Планировщик: проверка уже выполняется, user_id=%s пропущен.",
+                user_id,
+            )
+            continue
+
+        async with _check_lock:
+            if _check_busy.is_set():
+                # Пока ждали блокировку, её мог занять другой обработчик.
+                continue
+
+            _check_busy.set()
+            logger.info("📅 Планировщик: запускаю проверку для user_id=%s", user_id)
+
+            try:
+                results, errors = await asyncio.wait_for(
+                    asyncio.to_thread(_check_in_thread, user_id),
+                    timeout=CHECK_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                # Поток с Playwright продолжает работу — _check_busy остаётся
+                # выставленным, поэтому следующих пользователей не трогаем.
+                logger.warning(
+                    "⏱ Планировщик: проверка user_id=%s не уложилась в %s с.",
+                    user_id, CHECK_TIMEOUT_SECONDS,
+                )
+                continue
+            except Exception:
+                _check_busy.clear()
+                logger.exception(
+                    "❌ Планировщик: ошибка проверки для user_id=%s", user_id
+                )
+                continue
+
+            # Сбой отправки одному пользователю не должен прерывать
+            # проверку и отправку отчётов остальным.
+            try:
+                if errors:
+                    error_text = (
+                        "⚠️ Во время проверки возникли ошибки:\n"
+                        + "\n".join(errors)
+                    )
+                    await _send_report_to_user(bot, user_id, error_text)
+
+                if not results:
+                    if not errors:
+                        await _send_report_to_user(
+                            bot, user_id,
+                            "✅ Проверка завершена. Новых дел не найдено.",
+                        )
+                    continue
+
+                await _send_report_to_user(bot, user_id, format_new_cases_report(results))
+            except Exception:
+                logger.exception(
+                    "❌ Планировщик: не удалось отправить отчёт user_id=%s", user_id
+                )
 
 
 @router.message(Command("report"))

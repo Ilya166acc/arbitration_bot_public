@@ -104,6 +104,7 @@ class SecurityFixTests(unittest.TestCase):
                        get_all_clients=lambda _: [dict(inn='1', name='A'), dict(inn='2', name='B')],
                        fetch_cases_by_inn=lambda *a, **kw: [dict(caseNumber='X', plaintiffs=None, respondents=None)],
                        case_exists=lambda *a: False, add_case=add_case, time=clock,
+                       get_ai_summary=lambda *a, **kw: 'Резюме ИИ',
                        random=random, logger=logging.getLogger(__name__), CookieExpiredError=RuntimeError)
         results, errors = ns['check_all_clients'](1)
         self.assertFalse(errors)
@@ -174,7 +175,7 @@ class ReliabilityTests(unittest.TestCase):
         self.assertIn('context.set_default_navigation_timeout(PAGE_TIMEOUT_MS)', source)
         self.assertIn('page.set_default_timeout(PAGE_TIMEOUT_MS)', source)
         self.assertIn('page.set_default_navigation_timeout(PAGE_TIMEOUT_MS)', source)
-        self.assertIn('PLAYWRIGHT_PAGE_TIMEOUT_MS", "45000"', source)
+        self.assertIn('PLAYWRIGHT_PAGE_TIMEOUT_MS", "60000"', source)
         self.assertIn('PLAYWRIGHT_LAUNCH_TIMEOUT_MS", "30000"', source)
         self.assertIn('page.goto(', source)
         self.assertIn('timeout=PAGE_TIMEOUT_MS', source)

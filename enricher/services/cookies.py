@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 # === Жёсткие тайм-ауты Playwright (миллисекунды) ===
 # Без них page.goto()/click()/is_visible() могут ждать ответа бесконечно:
 # именно так проверка зависла более чем на 10 часов.
-PAGE_TIMEOUT_MS = int(os.getenv("PLAYWRIGHT_PAGE_TIMEOUT_MS", "45000"))
+PAGE_TIMEOUT_MS = int(os.getenv("PLAYWRIGHT_PAGE_TIMEOUT_MS", "60000"))
 BROWSER_LAUNCH_TIMEOUT_MS = int(os.getenv("PLAYWRIGHT_LAUNCH_TIMEOUT_MS", "30000"))
 
 # Внутренний бюджет ожиданий (~45 c), чтобы гарантированно уложиться

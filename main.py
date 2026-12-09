@@ -9,9 +9,18 @@ from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.types import ErrorEvent, TelegramObject
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
 
-from config import ALLOWED_USER_IDS, BOT_TOKEN, LOG_LEVEL
-from bot.handlers import router
+from config import (
+    ALLOWED_USER_IDS,
+    BOT_TOKEN,
+    CHECK_DAY_OF_WEEK,
+    CHECK_HOUR,
+    CHECK_MINUTE,
+    LOG_LEVEL,
+)
+from bot.handlers import router, scheduled_check
 from database.models import create_tables  # <-- ИМПОРТ
 
 logging.basicConfig(
@@ -86,6 +95,25 @@ async def main():
     dp.errors.register(on_error)
     dp.update.outer_middleware(AccessMiddleware())
     dp.include_router(router)
+
+    # 3. Еженедельный планировщик проверок (APScheduler, время московское)
+    scheduler = AsyncIOScheduler(timezone="Europe/Moscow")
+    scheduler.add_job(
+        scheduled_check,
+        CronTrigger(
+            day_of_week=CHECK_DAY_OF_WEEK,
+            hour=CHECK_HOUR,
+            minute=CHECK_MINUTE,
+        ),
+        args=(bot,),
+        id="scheduled_check",
+        replace_existing=True,
+    )
+    scheduler.start()
+    logger.info(
+        "📅 Планировщик запущен: проверка по расписанию %s %s:%02d (Europe/Moscow)",
+        CHECK_DAY_OF_WEEK, CHECK_HOUR, CHECK_MINUTE,
+    )
 
     await dp.start_polling(bot)
 
