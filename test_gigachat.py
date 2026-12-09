@@ -9,9 +9,9 @@ credentials = os.getenv("GIGACHAT_CREDENTIALS")
 print("🔑 Ключ авторизации найден, пробую подключиться...")
 
 try:
-    # Инициализируем клиент
-    # verify_ssl_certs=False нужен только для локальной разработки, так как могут потребоваться сертификаты Минцифры
-    giga = GigaChat(credentials=credentials, verify_ssl_certs=False)
+    # Инициализируем клиент. Проверка SSL — по GIGACHAT_CA_BUNDLE, если задан
+    # (сертификаты Минцифры), иначе стандартная (True).
+    giga = GigaChat(credentials=credentials, verify_ssl_certs=os.getenv("GIGACHAT_CA_BUNDLE", True))
 
     # Отправляем простой тестовый запрос
     response = giga.chat("Скажи 'Привет, мир!' и больше ничего.")

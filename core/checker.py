@@ -1,5 +1,7 @@
 import logging
+import os
 import random
+import sqlite3
 import time
 from typing import List, Dict
 
@@ -11,19 +13,51 @@ logger = logging.getLogger(__name__)
 
 # Предохранитель от «бесконечной» проверки: даже если в базе оказались
 # тысячи клиентов, один запуск не должен идти часами.
-def check_all_clients(user_id: int, max_clients: int = 200) -> tuple[Dict[str, List[Dict]], List[str]]:
+# Значение по умолчанию берётся из окружения (как в bot/handlers.py),
+# но вызывающий код передаёт CHECK_TIMEOUT_SECONDS явно.
+DEFAULT_CHECK_TIMEOUT_SECONDS = int(os.getenv("CHECK_TIMEOUT_SECONDS", "450"))
+
+
+def check_all_clients(
+    user_id: int,
+    max_clients: int = 20,
+    timeout_seconds: float | None = None,
+) -> tuple[Dict[str, List[Dict]], List[str]]:
     """
     Проверяет всех клиентов пользователя.
     Возвращает словарь с новыми делами и список ошибок.
 
     Функция синхронная и всегда вызывается из рабочего потока
-    (asyncio.to_thread), поэтому блокирующие запросы не тормозят event loop.
+    (_scrape_pool в bot/handlers.py), поэтому блокирующие запросы
+    не тормозят event loop.
+
+    timeout_seconds: жёсткий дедлайн на весь запуск. Перед обработкой
+    каждого клиента проверяется `time.monotonic() > deadline` — если
+    дедлайн вышел, проверка прерывается, а не идёт часами.
+    max_clients по умолчанию 20 (было 200): при ~20-30 с на клиента
+    запуск укладывается в ~7 минут.
     """
+    if timeout_seconds is None:
+        timeout_seconds = DEFAULT_CHECK_TIMEOUT_SECONDS
+    deadline = time.monotonic() + timeout_seconds
+
     clients = get_all_clients(user_id)
     result = {}
     errors = []
 
     for index, client in enumerate(clients):
+        # Строгий дедлайн: не начинаем нового клиента после истечения бюджета.
+        if time.monotonic() > deadline:
+            logger.warning(
+                "⏱ Дедлайн проверки истёк (%.0f с) — остальные клиенты пропущены.",
+                timeout_seconds,
+            )
+            errors.append(
+                f"⚠️ Проверка прервана по тайм-ауту ({timeout_seconds:.0f} с): "
+                "часть клиентов могла остаться непроверенной."
+            )
+            break
+
         if index >= max_clients:
             logger.warning(
                 "Достигнут лимит клиентов на один запуск (%d) — остальные пропущены.",
@@ -83,37 +117,51 @@ def check_all_clients(user_id: int, max_clients: int = 200) -> tuple[Dict[str, L
             if not case_number:
                 continue
 
-            # Если дело уже есть в базе — пропускаем
-            if case_exists(user_id, case_number):
+            # ВЕСЬ блок обработки дела (проверка существования, AI-резюме,
+            # запись в БД) обёрнут в try/except sqlite3.Error: сбой БД по
+            # одному делу не должен ронять проверку всего клиента.
+            try:
+                # Если дело уже есть в базе — пропускаем
+                if case_exists(user_id, case_number):
+                    continue
+
+                # Собираем данные дела
+                case_data = {
+                    "case_number": case_number,
+                    "client_inn": inn,
+                    "court": case.get("court") or "—",
+                    "plaintiff": ", ".join(case.get("plaintiffs") or []),
+                    "defendant": ", ".join(case.get("respondents") or []),
+                    "claim_amount": None,
+                    "receipt_date": case.get("date") or "—",
+                    "url": case.get("caseUrl"),
+                    "ai_summary": None,
+                }
+
+                # AI-резюме нового дела (GigaChat). При недоступности
+                # сервиса get_ai_summary вернёт None, а не исключение —
+                # в БД сохранится NULL, резюме можно перегенерировать позже.
+                ai_summary = get_ai_summary(
+                    case_data["court"],
+                    case_data["plaintiff"],
+                    case_data["defendant"],
+                    case_data["receipt_date"],
+                )
+                case_data["ai_summary"] = ai_summary
+
+                # Сохраняем в базу и добавляем в список
+                if add_case(user_id, case_data):
+                    new_cases.append(case_data)
+                    logger.info(f"  ➕ Новое дело: {case_number}")
+            except sqlite3.Error as e:
+                logger.error(
+                    "❌ Ошибка БД при обработке дела %s (ИНН %s): %s",
+                    case_number, inn, e,
+                )
+                errors.append(
+                    f"Ошибка БД по делу {case_number} (клиент {name}): {e}"
+                )
                 continue
-
-            # Собираем данные дела
-            case_data = {
-                "case_number": case_number,
-                "client_inn": inn,
-                "court": case.get("court") or "—",
-                "plaintiff": ", ".join(case.get("plaintiffs") or []),
-                "defendant": ", ".join(case.get("respondents") or []),
-                "claim_amount": None,
-                "receipt_date": case.get("date") or "—",
-                "url": case.get("caseUrl"),
-                "ai_summary": None,
-            }
-
-            # AI-резюме нового дела (GigaChat). При ошибке сервиса
-            # get_ai_summary вернёт строку-заглушку, а не исключение.
-            ai_summary = get_ai_summary(
-                case_data["court"],
-                case_data["plaintiff"],
-                case_data["defendant"],
-                case_data["receipt_date"],
-            )
-            case_data["ai_summary"] = ai_summary
-
-            # Сохраняем в базу и добавляем в список
-            if add_case(user_id, case_data):
-                new_cases.append(case_data)
-                logger.info(f"  ➕ Новое дело: {case_number}")
 
         if new_cases:
             # setdefault: у двух клиентов может совпадать название,

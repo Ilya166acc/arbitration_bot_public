@@ -12,13 +12,17 @@ from urllib3.util.retry import Retry
 # Проверка SSL при запросах к kad.arbitr.ru через прокси:
 # - если задан путь к CA-бандлу (.pem) в KAD_CA_BUNDLE (например,
 #   Russian Trusted Root CA / Минцифры или CA прокси), проверяем SSL по нему;
-# - иначе используем verify=False, чтобы обойти CERTIFICATE_VERIFY_FAILED
-#   при работе через резидентный прокси.
+# - иначе используем стандартную проверку (True).
+# Никогда не отключаем проверку молча (раньше было verify=False):
+# это открывало MITM через прокси. Если резидентный прокси требует
+# свой CA, задайте KAD_CA_BUNDLE=/path/to/ca-bundle.pem.
 KAD_CA_BUNDLE = os.getenv("KAD_CA_BUNDLE", "").strip() or None
-SSL_VERIFY: bool | str = KAD_CA_BUNDLE if KAD_CA_BUNDLE else False
+SSL_VERIFY: bool | str = KAD_CA_BUNDLE if KAD_CA_BUNDLE else True
 
 if SSL_VERIFY is False:
     # Подавляем предупреждения об отключённой проверке SSL при verify=False.
+    # (Оставлено для явного verify=False в тестах/вызовах; по умолчанию
+    # SSL_VERIFY=True, см. выше.)
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # enricher может запускаться и как отдельный CLI из своей папки.

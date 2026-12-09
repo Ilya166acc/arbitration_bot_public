@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from core.proxy import parse_proxy_url, redact_proxy_error
+from core.proxy import ProxyConfigError, parse_proxy_url, redact_proxy_error
 
 ROOT = Path(__file__).resolve().parents[1]
 HTTP_PROXY = "http://account-zone-cis-region-ru-session-123-sessTime-30:p%40ss%3Aword@ru.proxy.rucaptcha.com:2334"
@@ -52,13 +52,28 @@ class ProxySettingsTests(unittest.TestCase):
         self.assertEqual(remote_dns.as_playwright()["server"], "socks5://ru.proxy.rucaptcha.com:2333")
         self.assertTrue(remote_dns.as_requests()["https"].startswith("socks5h://"))
 
-    def test_missing_or_invalid_proxy_falls_back_without_leaking_secrets(self):
-        for value in (None, "", "   ", "ftp://user:secret@host:2334", "http://user:secret@host",
+    def test_missing_proxy_is_direct_and_invalid_proxy_raises_without_leaking_secrets(self):
+        # Не задан -> прямое соединение (None).
+        for value in (None, "", "   "):
+            with self.subTest(value=value), self.assertLogs("core.proxy", level="ERROR"):
+                self.assertIsNone(parse_proxy_url(value))
+        # Задан, но некорректен -> ProxyConfigError, а не молчаливый fallback.
+        for value in ("ftp://user:secret@host:2334", "http://user:secret@host",
                       "http://user@host:2334", "http://user:secret@host:99999",
                       "http://user:secret@host:2334/path"):
             with self.subTest(value=value), self.assertLogs("core.proxy", level="ERROR") as logs:
-                self.assertIsNone(parse_proxy_url(value))
+                with self.assertRaises(ProxyConfigError):
+                    parse_proxy_url(value)
             self.assertNotIn("secret", "\n".join(logs.output))
+
+    def test_invalid_proxy_falls_back_only_with_allow_direct_connection(self):
+        with patch.dict(os.environ, {"ALLOW_DIRECT_CONNECTION": "1"}):
+            with self.assertLogs("core.proxy", level="WARNING"):
+                self.assertIsNone(parse_proxy_url("http://user:secret@host"))
+        with patch.dict(os.environ, {"ALLOW_DIRECT_CONNECTION": "0"}):
+            with self.assertLogs("core.proxy", level="ERROR"):
+                with self.assertRaises(ProxyConfigError):
+                    parse_proxy_url("http://user:secret@host")
 
     def test_redacts_credentials_from_errors(self):
         settings = parse_proxy_url(HTTP_PROXY)
@@ -125,7 +140,13 @@ class CasesProxyWiringTests(unittest.TestCase):
         ns = self.namespace(HTTP_PROXY)
         _, _, _, proxies = ns["build_cases_request"](1, 25)
         self.assertEqual(proxies, {"http": HTTP_PROXY, "https": HTTP_PROXY})
+        # Некорректный PROXY_URL больше не даёт молчаливый fallback на direct.
         ns = self.namespace("invalid")
+        with self.assertLogs("core.proxy", level="ERROR"):
+            with self.assertRaises(ProxyConfigError):
+                ns["build_cases_request"](1, 25)
+        # С ALLOW_DIRECT_CONNECTION=1 — прямое соединение (proxies=None).
+        ns = self.namespace(None)
         self.assertIsNone(ns["build_cases_request"](1, 25)[3])
 
     def test_fetch_passes_proxies_to_session_post(self):
@@ -216,12 +237,23 @@ class ParserProxyWiringTests(unittest.TestCase):
             "password": "p@ss:word",
         })
 
-    def test_invalid_proxy_falls_back_to_direct_browser(self):
+    def test_invalid_proxy_raises_instead_of_direct_browser(self):
         def browser(**kwargs):
             return {"cookies": {"session": "x"}, "seen_proxy": kwargs["proxy"]}
 
         ns = self.namespace("not-a-proxy-url", browser)
-        ns["refresh_cookies"](5)
+        with self.assertLogs("core.proxy", level="ERROR"):
+            with self.assertRaises(ProxyConfigError):
+                ns["refresh_cookies"](5)
+        self.saved.assert_not_called()
+
+    def test_invalid_proxy_falls_back_to_direct_browser_only_with_allow_direct(self):
+        def browser(**kwargs):
+            return {"cookies": {"session": "x"}, "seen_proxy": kwargs["proxy"]}
+
+        ns = self.namespace("not-a-proxy-url", browser)
+        with patch.dict(os.environ, {"ALLOW_DIRECT_CONNECTION": "1"}):
+            ns["refresh_cookies"](5)
         self.assertIsNone(self.saved.call_args.args[1]["seen_proxy"])
 
     def test_browser_proxy_failure_is_raised_and_redacted(self):

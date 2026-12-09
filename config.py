@@ -10,8 +10,12 @@ GIGACHAT_CREDENTIALS = os.getenv("GIGACHAT_CREDENTIALS")
 # Прокси для kad.arbitr.ru (RuCaptcha residential и совместимые).
 # Пример: http://USER:PASSWORD@ru.proxy.rucaptcha.com:2334
 # Для SOCKS5: socks5://USER:PASSWORD@ru.proxy.rucaptcha.com:2333
-# Если переменная не задана или некорректна, используется прямое соединение.
+# Если переменная не задана — прямое соединение. Если задана, но
+# некорректна — бот не стартует (ProxyConfigError), если только не задан
+# ALLOW_DIRECT_CONNECTION=1 (тогда при битой конфигурации — прямое).
 PROXY_URL = os.getenv("PROXY_URL")
+# Разрешить прямое соединение при некорректном PROXY_URL (только для отладки).
+ALLOW_DIRECT_CONNECTION = os.getenv("ALLOW_DIRECT_CONNECTION", "").strip() == "1"
 # Список ID пользователей, которым разрешен доступ
 ALLOWED_USER_IDS = [int(x.strip()) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip()]
 
@@ -43,6 +47,9 @@ COOKIE_REFRESH_TIMEOUT = int(os.getenv("COOKIE_REFRESH_TIMEOUT", "120"))
 # === GigaChat ===
 GIGACHAT_MODEL = "GigaChat"  # Lite-версия, бесплатная
 GIGACHAT_TEMPERATURE = 0.1    # Чем ниже — тем строже и предсказуемее
+# Путь к CA-бандлу для проверки SSL GigaChat (например, сертификаты Минцифры).
+# Если не задан — стандартная проверка (True). См. core/ai_summarizer.py.
+GIGACHAT_CA_BUNDLE = os.getenv("GIGACHAT_CA_BUNDLE") or None
 
 # === Логирование ===
 LOG_LEVEL = "INFO"
