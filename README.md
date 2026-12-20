@@ -9,11 +9,16 @@ Telegram-бот для мониторинга арбитражных дел кл
 | --- | --- |
 | `/start`, `/help` | Приветствие и справка |
 | `/clients` | Список отслеживаемых клиентов |
-| `/add <ИНН> [дни]` | Добавить клиента (ИНН проверяется по контрольной сумме) |
+| `/add <ИНН> <Название>` | Добавить клиента (ИНН проверяется по контрольной сумме) |
 | `/del <ИНН>` | Удалить клиента и его дела |
 | `/load` | Загрузить клиентов из `data/clients.csv` |
-| `/check` | Запустить проверку сейчас |
+| `/check` | Проверка за 30 дней: в отчёт попадают только новые дела |
+| `/check <N>` | Проверка за последние N дней (1–365): в отчёт попадают все дела, новые сохраняются в БД |
 | `/report` | Отчёт по сохранённым делам |
+
+`/add` принимает название с пробелами (`/add 7707083893 ООО «Ромашка»`); если указать
+только ИНН, название подставится как `Клиент (ИНН <ИНН>)`. Период в `/add` не задаётся:
+в БД пишется `days_back=30`, а конкретный период выбирается при проверке (`/check <N>`).
 
 ## Тайм-ауты и защита от зависаний
 
@@ -23,7 +28,7 @@ Playwright синхронный и не умеет прерывать собст
 | Что | Где | Значение |
 | --- | --- | --- |
 | `page`/`context` default timeout, `page.goto`, `launch` | `enricher/services/cookies.py` | 30 с (`PLAYWRIGHT_PAGE_TIMEOUT_MS`, `PLAYWRIGHT_LAUNCH_TIMEOUT_MS`) |
-| Обновление кук целиком (`ThreadPoolExecutor` + `future.result(timeout=...)`) | `core/parser.py` | 60 с (`COOKIE_REFRESH_TIMEOUT`) |
+| Обновление кук целиком (`multiprocessing.Process` + жёсткий `terminate()`/`kill()`) | `core/parser.py` | 60 с (`COOKIE_REFRESH_TIMEOUT`) |
 | Одна проверка всех клиентов (`asyncio.wait_for`) | `bot/handlers.py` | 450 с (`CHECK_TIMEOUT_SECONDS`) |
 | Запросы к сайту (`requests`, connect/read) | `enricher/services/cases.py` | 10 / 45 с (`KAD_CONNECT_TIMEOUT`, `KAD_READ_TIMEOUT`) + 3 повтора |
 | Пагинация по одному ИНН | `core/parser.py` | не более 50 страниц |
@@ -56,12 +61,18 @@ Cron-задача создаётся с явной таймзоной `ZoneInfo(
 `CHECK_INTERVAL_DAYS`, `main.py` запускает догоняющую проверку через
 `asyncio.create_task(scheduled_check(bot))`.
 
-## AI-резюме
+## AI-резюме и цена иска
 
 Клиент GigaChat создаётся один раз на процесс (синглтон). При ошибке или
 rate-limit (429) `get_ai_summary` возвращает `None`, в `cases.ai_summary`
 пишется `NULL` — резюме можно сгенерировать позже, а в отчётах бот показывает
 «Резюме недоступно».
+
+Для каждого **нового** дела бот открывает карточку на kad.arbitr.ru
+(`fetch_case_html` + `parse_case_details`), достаёт «Цену иска» и передаёт её
+в промпт GigaChat вместе с истцом, ответчиком, судом и датой. Если цену иска
+получить не удалось (сеть, 451, изменившаяся разметка), пишется предупреждение
+в лог, `claim_amount=NULL`, а дело всё равно сохраняется и попадает в отчёт.
 
 ## Переменные окружения
 
@@ -104,12 +115,19 @@ SOCKS5 с авторизацией, поэтому для полной рабо�
 собственный CA (например, сертификаты Минцифры), укажите путь к бандлу:
 
 ```env
-GIGACHAT_CA_BUNDLE=/app/certs/russian-trusted-ca.pem
-KAD_CA_BUNDLE=/app/certs/russian-trusted-ca.pem
+GIGACHAT_CA_BUNDLE=/usr/local/share/ca-certificates/russian_trusted_root_ca.crt
+KAD_CA_BUNDLE=/usr/local/share/ca-certificates/russian_trusted_root_ca.crt
 ```
 
-Молча отключать проверку SSL (`verify=False`) код больше не умеет — это
-закрывало бы MITM через прокси.
+Для GigaChat путь передаётся в SDK явно — `GigaChat(ca_bundle_file=..., verify_ssl_certs=True)`:
+SDK проверяет SSL по `certifi`/`requests`, поэтому одного системного хранилища
+контейнера (`update-ca-certificates`) недостаточно. В `verify_ssl_certs` попадает
+только `bool`, строка-путь туда больше не передаётся. Если `GIGACHAT_CA_BUNDLE`
+не задан или файла нет, бот пишет WARNING и работает с `verify_ssl_certs=False`
+(иначе GigaChat был бы недоступен на Bothost).
+
+Для запросов к kad.arbitr.ru молча отключать проверку SSL (`verify=False`) код
+не умеет — это закрывало бы MITM через прокси.
 
 ## Запуск
 

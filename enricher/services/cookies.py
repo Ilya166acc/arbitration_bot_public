@@ -110,7 +110,7 @@ def get_cookies_via_browser(start_url: str, proxy: dict | None, user_agent: str,
                     logger.info("Нажали кнопку 'Найти', ждем загрузки результатов...")
                     
                     try:
-                        page.wait_for_selector('a.num_case, .b-found-nothing', timeout=15000)
+                        page.wait_for_selector('a.num_case, .b-found-nothing', timeout=CLICK_RESULT_WAIT_MS)
                         logger.info("Результаты поиска успешно загрузились!")
                     except Exception:
                         logger.warning("Не дождались таблицы результатов.")

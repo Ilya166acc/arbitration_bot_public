@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import signal
 import sqlite3
 import subprocess
@@ -49,21 +50,37 @@ class SecurityFixTests(unittest.TestCase):
         self.assertEqual(ns['html_value']('<b>A&B_*'), '&lt;b&gt;A&amp;B_*')
         self.assertEqual(ns['html_value'](None), '—')
 
-    def test_add_days_and_command_object(self):
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock
+    def test_add_inn_and_name(self):
+        """`/add <ИНН> <Название>`: имя с пробелами, период всегда 30 дней."""
         add_client = Mock(return_value=True)
         ns = functions('bot/handlers.py', {'cmd_add', 'is_valid_inn', 'html_value'},
                        asyncio=asyncio, Message=object, CommandObject=object, escape=escape,
                        add_client=add_client)
-        for args in ('7707083893 0', '7707083893 366', '7707083893 nope'):
+
+        def call(args):
             message = SimpleNamespace(from_user=SimpleNamespace(id=1), answer=AsyncMock())
             asyncio.run(ns['cmd_add'](message, SimpleNamespace(args=args)))
-        add_client.assert_not_called()
-        for days in (1, 365):
-            message = SimpleNamespace(from_user=SimpleNamespace(id=1), answer=AsyncMock())
-            asyncio.run(ns['cmd_add'](message, SimpleNamespace(args=f'7707083893 {days}')))
-            self.assertEqual(add_client.call_args.args[-1], days)
+            return message
+
+        # Пустой вызов и неверный ИНН (в т.ч. битая контрольная сумма).
+        for args in ('', '   ', '123', '<b>123</b>', '7707083894 ООО «Ромашка»'):
+            message = call(args)
+            add_client.assert_not_called()
+            self.assertTrue(message.answer.called)
+
+        # Название из нескольких слов сохраняется целиком, days_back = 30.
+        call('7707083893 ООО «Ромашка» и Ко')
+        self.assertEqual(
+            add_client.call_args.args,
+            (1, '7707083893', 'ООО «Ромашка» и Ко', 30),
+        )
+
+        # Обратная совместимость: только ИНН -> название по умолчанию.
+        call('7707083893')
+        self.assertEqual(
+            add_client.call_args.args,
+            (1, '7707083893', 'Клиент (ИНН 7707083893)', 30),
+        )
 
     def test_challenge_retry_empty_results_and_pagination(self):
         class CookieExpiredError(Exception):
@@ -103,7 +120,11 @@ class SecurityFixTests(unittest.TestCase):
     def test_checker_nullable_fields_and_client_delay(self):
         clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock())
         add_case = Mock(return_value=True)
-        ns = functions('core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+        ns = functions('core/checker.py', {'check_all_clients', '_case_data_from_row'}, Dict=dict, List=list,
+                       sqlite3=sqlite3,
+                       _build_case_details_context=lambda: None,
+                       _fetch_claim_amount=lambda *a, **kw: None,
+                       get_cases_by_client=lambda *a, **kw: [],
                        DEFAULT_CHECK_TIMEOUT_SECONDS=450,
                        get_all_clients=lambda _: [dict(inn='1', name='A'), dict(inn='2', name='B')],
                        fetch_cases_by_inn=lambda *a, **kw: [dict(caseNumber='X', plaintiffs=None, respondents=None)],
@@ -120,7 +141,11 @@ class SecurityFixTests(unittest.TestCase):
     def test_checker_saves_null_ai_summary_when_gigachat_unavailable(self):
         clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock())
         add_case = Mock(return_value=True)
-        ns = functions('core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+        ns = functions('core/checker.py', {'check_all_clients', '_case_data_from_row'}, Dict=dict, List=list,
+                       sqlite3=sqlite3,
+                       _build_case_details_context=lambda: None,
+                       _fetch_claim_amount=lambda *a, **kw: None,
+                       get_cases_by_client=lambda *a, **kw: [],
                        DEFAULT_CHECK_TIMEOUT_SECONDS=450,
                        get_all_clients=lambda _: [dict(inn='1', name='A')],
                        fetch_cases_by_inn=lambda *a, **kw: [dict(caseNumber='X')],
@@ -137,7 +162,10 @@ class SecurityFixTests(unittest.TestCase):
     def test_checker_continues_when_database_error_occurred(self):
         clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock())
         add_case = Mock(return_value=True)
-        ns = functions('core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+        ns = functions('core/checker.py', {'check_all_clients', '_case_data_from_row'}, Dict=dict, List=list,
+                       _build_case_details_context=lambda: None,
+                       _fetch_claim_amount=lambda *a, **kw: None,
+                       get_cases_by_client=lambda *a, **kw: [],
                        DEFAULT_CHECK_TIMEOUT_SECONDS=450,
                        sqlite3=sqlite3,
                        get_all_clients=lambda _: [dict(inn='1', name='A')],
@@ -163,7 +191,10 @@ class SecurityFixTests(unittest.TestCase):
         # проверяется уже после истечения бюджета времени.
         ticks = iter([0.0, 0.0, 1000.0])
         fetch = Mock(return_value=[])
-        ns = functions('core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+        ns = functions('core/checker.py', {'check_all_clients', '_case_data_from_row'}, Dict=dict, List=list,
+                       _build_case_details_context=lambda: None,
+                       _fetch_claim_amount=lambda *a, **kw: None,
+                       get_cases_by_client=lambda *a, **kw: [],
                        DEFAULT_CHECK_TIMEOUT_SECONDS=450,
                        sqlite3=sqlite3,
                        get_all_clients=lambda _: [dict(inn='1', name='A'), dict(inn='2', name='B')],
@@ -501,7 +532,10 @@ class ReliabilityTests(unittest.TestCase):
         clock = SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock())
         fetch = Mock(side_effect=TimeoutError('куки не обновились за 60 с'))
         ns = functions(
-            'core/checker.py', {'check_all_clients'}, Dict=dict, List=list,
+            'core/checker.py', {'check_all_clients', '_case_data_from_row'}, Dict=dict, List=list,
+                       _build_case_details_context=lambda: None,
+                       _fetch_claim_amount=lambda *a, **kw: None,
+                       get_cases_by_client=lambda *a, **kw: [],
             DEFAULT_CHECK_TIMEOUT_SECONDS=450,
             get_all_clients=lambda _: [dict(inn='1', name='A'), dict(inn='2', name='B')],
             fetch_cases_by_inn=fetch,
@@ -532,6 +566,7 @@ class ReliabilityTests(unittest.TestCase):
         ns = functions(
             'bot/handlers.py', {'cmd_check', '_check_in_thread'},
             Message=object,
+            CommandObject=object,
             asyncio=asyncio,
             logger=logging.getLogger(__name__),
             _user_locks=locks,
@@ -701,10 +736,15 @@ class ReliabilityTests(unittest.TestCase):
         self.assertIn('def get_last_check_time()', db_source)
         self.assertIn('def set_last_check_time(', db_source)
 
-    def test_gigachat_singleton_and_ssl_verification(self):
+    def test_gigachat_singleton_and_ca_bundle(self):
         source = (ROOT / 'core/ai_summarizer.py').read_text()
         self.assertIn('_gigachat_client', source)
-        self.assertIn('os.getenv("GIGACHAT_CA_BUNDLE", True)', source)
+        # Путь к CA-бандлу берётся из окружения и уходит в ca_bundle_file,
+        # а не в verify_ssl_certs (строка там трактовалась бы как True).
+        self.assertIn('os.getenv("GIGACHAT_CA_BUNDLE")', source)
+        self.assertIn('ca_bundle_file=ca_bundle', source)
+        self.assertIn('os.path.isfile(ca_bundle)', source)
+        self.assertNotIn('os.getenv("GIGACHAT_CA_BUNDLE", True)', source)
         tree = ast.parse(source)
         ssl_values = [
             ast.unparse(kw.value) for node in ast.walk(tree)
@@ -714,7 +754,8 @@ class ReliabilityTests(unittest.TestCase):
             for kw in node.keywords if kw.arg == 'verify_ssl_certs'
         ]
         self.assertTrue(ssl_values, 'GigaChat должен получать verify_ssl_certs')
-        self.assertNotIn('False', ssl_values, 'SSL нельзя отключать молча')
+        # Только bool: True с бандлом, False — fallback с WARNING.
+        self.assertEqual(sorted(ssl_values), ['False', 'True'])
         cases = (ROOT / 'enricher/services/cases.py').read_text()
         self.assertNotIn('else False', cases)
         self.assertIn('SSL_VERIFY: bool | str = KAD_CA_BUNDLE if KAD_CA_BUNDLE else True', cases)
@@ -744,6 +785,315 @@ class ReliabilityTests(unittest.TestCase):
         self.assertIn('Retry(', source)
         self.assertIn('status_forcelist=RETRY_STATUSES', source)
         self.assertIn('allowed_methods=frozenset({"GET", "POST", "HEAD"})', source)
+
+
+class CustomerRequirementsTests(unittest.TestCase):
+    """Регрессии по 4 требованиям заказчика: /add, /check <N>, claim_amount, GigaChat SSL."""
+
+    # ---------- /add <ИНН> <Название> ----------
+
+    def test_cmd_help_documents_new_formats(self):
+        source = (ROOT / 'bot/handlers.py').read_text()
+        self.assertIn('/add <code>&lt;ИНН&gt; &lt;Название&gt;</code>', source)
+        self.assertIn('/check <code>&lt;N&gt;</code>', source)
+        self.assertNotIn('&lt;ИНН&gt; [дни]', source)
+
+    # ---------- /check <N> ----------
+
+    def test_cmd_check_parses_optional_days(self):
+        seen = {}
+        pool = ThreadPoolExecutor(max_workers=1)
+
+        def fake_check(user_id, timeout_seconds=None, override_days_back=None):
+            seen['override'] = override_days_back
+            return {}, []
+
+        ns = functions(
+            'bot/handlers.py', {'cmd_check', '_check_in_thread'},
+            Message=object, CommandObject=object, asyncio=asyncio,
+            logger=logging.getLogger(__name__),
+            _user_locks=defaultdict(asyncio.Lock),
+            _user_busy=defaultdict(threading.Event),
+            _scrape_pool=pool,
+            CHECK_TIMEOUT_SECONDS=30,
+            check_all_clients=fake_check,
+            html_value=lambda value: escape(str(value)),
+            send_long_message=AsyncMock(),
+            set_last_check_time=Mock(),
+            format_new_cases_report=lambda results, title=None: title or 'отчёт',
+        )
+
+        def call(args):
+            seen.clear()
+            message = SimpleNamespace(from_user=SimpleNamespace(id=1), answer=AsyncMock())
+            asyncio.run(ns['cmd_check'](message, SimpleNamespace(args=args)))
+            return message
+
+        try:
+            # /check -> режим «только новые»
+            call('')
+            self.assertIsNone(seen['override'])
+
+            # /check <N> -> все дела за N дней
+            for days in (1, 30, 365):
+                call(str(days))
+                self.assertEqual(seen['override'], days)
+
+            # Мусор в аргументе -> проверка не запускается.
+            for args in ('0', '366', 'abc', '10 20', '-5'):
+                message = call(args)
+                self.assertNotIn('override', seen)
+                self.assertTrue(message.answer.called)
+        finally:
+            pool.shutdown(wait=True)
+
+    def _checker_namespace(self, **overrides):
+        namespace = dict(
+            Dict=dict, List=list, sqlite3=sqlite3,
+            DEFAULT_CHECK_TIMEOUT_SECONDS=450,
+            time=SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock()),
+            random=random, logger=logging.getLogger(__name__),
+            CookieExpiredError=RuntimeError,
+            _build_case_details_context=lambda: None,
+            _fetch_claim_amount=lambda *a, **kw: None,
+            get_cases_by_client=Mock(return_value=[]),
+            case_exists=lambda *a: False,
+            add_case=Mock(return_value=True),
+            get_ai_summary=lambda *a, **kw: 'Резюме ИИ',
+        )
+        namespace.update(overrides)
+        return functions('core/checker.py', {'check_all_clients', '_case_data_from_row'},
+                         **namespace)
+
+    def test_check_default_mode_reports_only_new_cases(self):
+        add_case = Mock(return_value=True)
+        get_saved = Mock(return_value=[dict(case_number='OLD')])
+        fetch = Mock(return_value=[dict(caseNumber='OLD'), dict(caseNumber='NEW')])
+        ns = self._checker_namespace(
+            get_all_clients=lambda _: [dict(inn='1', name='A', days_back=7)],
+            fetch_cases_by_inn=fetch,
+            case_exists=lambda user_id, number: number == 'OLD',
+            add_case=add_case,
+            get_cases_by_client=get_saved,
+        )
+
+        results, errors = ns['check_all_clients'](1)
+
+        self.assertFalse(errors)
+        # В отчёт попадает только новое дело, период — days_back клиента.
+        self.assertEqual([c['case_number'] for c in results['A']], ['NEW'])
+        self.assertEqual(fetch.call_args.kwargs['days_back'], 7)
+        self.assertEqual(
+            [call.args[1]['case_number'] for call in add_case.call_args_list], ['NEW']
+        )
+        get_saved.assert_not_called()  # в режиме /check БД на чтение не нужна
+
+    def test_check_override_days_back_reports_all_cases(self):
+        add_case = Mock(return_value=True)
+        fetch = Mock(return_value=[dict(caseNumber='OLD'), dict(caseNumber='NEW')])
+        stored = dict(
+            case_number='OLD', court='АС Москвы', plaintiff='ООО А', defendant='ООО Б',
+            claim_amount='500 000 руб.', receipt_date='01.01.2026',
+            url='https://kad.arbitr.ru/Card/old', ai_summary='старое резюме',
+        )
+
+        ns = self._checker_namespace(
+            get_all_clients=lambda _: [dict(inn='1', name='A', days_back=7)],
+            fetch_cases_by_inn=fetch,
+            case_exists=lambda user_id, number: number == 'OLD',
+            add_case=add_case,
+            get_cases_by_client=lambda *a, **kw: [stored],
+        )
+
+        results, errors = ns['check_all_clients'](1, override_days_back=90)
+
+        self.assertFalse(errors)
+        # В отчёте оба дела (в т.ч. уже сохранённое), из БД берётся резюме.
+        self.assertEqual([c['case_number'] for c in results['A']], ['OLD', 'NEW'])
+        self.assertEqual(results['A'][0]['ai_summary'], 'старое резюме')
+        self.assertEqual(results['A'][0]['claim_amount'], '500 000 руб.')
+        # override важнее days_back клиента.
+        self.assertEqual(fetch.call_args.kwargs['days_back'], 90)
+        # В БД сохраняется только новое дело.
+        self.assertEqual(
+            [call.args[1]['case_number'] for call in add_case.call_args_list], ['NEW']
+        )
+
+    # ---------- claim_amount ----------
+
+    def test_claim_amount_is_passed_to_ai_and_saved(self):
+        add_case = Mock(return_value=True)
+        ai_calls = []
+
+        def fake_ai(*args, **kwargs):
+            ai_calls.append(args)
+            return 'Резюме'
+
+        ns = self._checker_namespace(
+            _build_case_details_context=lambda: ('cookies', {}, None),
+            _fetch_claim_amount=lambda url, ctx: '1 000 000 руб.' if ctx else None,
+            get_all_clients=lambda _: [dict(inn='1', name='A')],
+            fetch_cases_by_inn=lambda *a, **kw: [dict(caseNumber='X', caseUrl='/Card/1')],
+            add_case=add_case,
+            get_ai_summary=fake_ai,
+        )
+
+        results, errors = ns['check_all_clients'](1)
+
+        self.assertFalse(errors)
+        self.assertEqual(add_case.call_args.args[1]['claim_amount'], '1 000 000 руб.')
+        self.assertEqual(results['A'][0]['claim_amount'], '1 000 000 руб.')
+        self.assertEqual(ai_calls[0][-1], '1 000 000 руб.')
+
+    def test_claim_amount_errors_do_not_break_case(self):
+        ns = functions('core/checker.py', {'_fetch_claim_amount'},
+                       logger=logging.getLogger(__name__))
+
+        # Нет URL / нет контекста / недоступен enricher — просто None.
+        self.assertIsNone(ns['_fetch_claim_amount'](None, ('c', {}, None)))
+        self.assertIsNone(ns['_fetch_claim_amount']('/Card/1', None))
+        self.assertIsNone(ns['_fetch_claim_amount']('/Card/1', ('c', {}, None)))
+
+    def test_case_details_extracts_claim_amount(self):
+        class Node:
+            def __init__(self, text, sibling=None):
+                self._text = text
+                self._sibling = sibling
+
+            def get_text(self, separator=' ', strip=False):
+                return self._text
+
+            def find_next_sibling(self):
+                return self._sibling
+
+        def soup(nodes):
+            return SimpleNamespace(find_all=lambda tags: nodes)
+
+        ns = functions('enricher/services/case_details.py', {'_extract_claim_amount'}, re=re)
+
+        # Значение в соседней ячейке таблицы.
+        value = Node('1 000 000 руб.')
+        self.assertEqual(
+            ns['_extract_claim_amount'](soup([Node('Цена иска:', sibling=value)])),
+            '1 000 000 руб.',
+        )
+        # Значение в той же ячейке.
+        self.assertEqual(
+            ns['_extract_claim_amount'](soup([Node('Цена иска: 250 000 руб.')])),
+            '250 000 руб.',
+        )
+        # Нет цены иска / мусорный длинный узел.
+        self.assertIsNone(ns['_extract_claim_amount'](soup([Node('Истец: ООО А')])))
+        self.assertIsNone(
+            ns['_extract_claim_amount'](soup([Node('Цена иска: ' + 'x' * 300)]))
+        )
+
+    def test_ai_summary_prompt_mentions_claim_amount(self):
+        prompts = []
+
+        class FakeGiga:
+            def chat(self, prompt):
+                prompts.append(prompt)
+                return SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content=' Резюме '))])
+
+        ns = functions('core/ai_summarizer.py', {'get_ai_summary'},
+                       logger=logging.getLogger(__name__),
+                       _get_gigachat_client=lambda: FakeGiga())
+
+        self.assertEqual(
+            ns['get_ai_summary']('АС Москвы', 'ООО А', 'ООО Б', '01.02.2026', '1 000 000 руб.'),
+            'Резюме',
+        )
+        self.assertIn('Цена иска: 1 000 000 руб.', prompts[-1])
+        self.assertIn('Обязательно укажи цену иска', prompts[-1])
+
+        # Без цены иска соответствующая часть промпта опускается.
+        ns['get_ai_summary']('АС Москвы', 'ООО А', 'ООО Б', '01.02.2026', None)
+        self.assertNotIn('Цена иска:', prompts[-1])
+
+    def test_report_shows_claim_amount(self):
+        ns = functions('bot/handlers.py', {'format_new_cases_report', 'html_value'},
+                       escape=escape)
+        report = ns['format_new_cases_report'](
+            {'ООО А': [dict(case_number='А40-1/2026', court='АС Москвы', plaintiff='ООО А',
+                            defendant='ООО Б', receipt_date='01.02.2026',
+                            url='https://kad.arbitr.ru/Card/1',
+                            claim_amount='1 000 000 руб.', ai_summary='Резюме')]},
+            '🔔 <b>Все дела за 30 дн.</b>',
+        )
+        self.assertIn('Все дела за 30 дн.', report)
+        self.assertIn('💰 Цена иска: 1 000 000 руб.', report)
+
+    # ---------- GigaChat SSL ----------
+
+    def test_gigachat_client_uses_ca_bundle_file(self):
+        created = []
+        fake_client = SimpleNamespace()
+
+        def fake_gigachat(**kwargs):
+            created.append(kwargs)
+            return fake_client
+
+        def build():
+            return functions(
+                'core/ai_summarizer.py', {'_get_gigachat_client'},
+                os=os, logger=logging.getLogger('core.ai_summarizer'),
+                GigaChat=fake_gigachat, threading=threading,
+                _gigachat_client=None, _gigachat_client_lock=threading.Lock(),
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = os.path.join(directory, 'russian_trusted_root_ca.crt')
+            Path(bundle).write_text('cert')
+
+            ns = build()
+            with unittest.mock.patch.dict(
+                os.environ,
+                {'GIGACHAT_CA_BUNDLE': bundle, 'GIGACHAT_CREDENTIALS': 'key'},
+            ):
+                ns['_get_gigachat_client']()
+                ns['_get_gigachat_client']()
+
+            self.assertEqual(created[-1]['ca_bundle_file'], bundle)
+            self.assertIs(created[-1]['verify_ssl_certs'], True)
+            self.assertEqual(len(created), 1)  # синглтон: клиент создан один раз
+            self.assertIs(ns['_gigachat_client'], fake_client)
+
+            # Файла нет -> WARNING и fallback на verify_ssl_certs=False.
+            ns = build()
+            with unittest.mock.patch.dict(
+                os.environ,
+                {'GIGACHAT_CA_BUNDLE': os.path.join(directory, 'missing.crt'),
+                 'GIGACHAT_CREDENTIALS': 'key'},
+            ):
+                with self.assertLogs('core.ai_summarizer', level='WARNING'):
+                    ns['_get_gigachat_client']()
+
+            self.assertNotIn('ca_bundle_file', created[-1])
+            self.assertIs(created[-1]['verify_ssl_certs'], False)
+
+    # ---------- прочие мелочи ----------
+
+    def test_requirements_include_pdfminer(self):
+        self.assertIn('pdfminer.six', (ROOT / 'requirements.txt').read_text())
+        self.assertIn(
+            'from pdfminer.high_level import extract_text_to_fp',
+            (ROOT / 'enricher/services/case_details.py').read_text(),
+        )
+
+    def test_cookie_results_wait_uses_constant(self):
+        source = (ROOT / 'enricher/services/cookies.py').read_text()
+        self.assertIn('CLICK_RESULT_WAIT_MS', source.split('wait_for_selector')[0])
+        self.assertIn(
+            "wait_for_selector('a.num_case, .b-found-nothing', timeout=CLICK_RESULT_WAIT_MS)",
+            source,
+        )
+        self.assertNotIn("timeout=15000", source)
+
+    def test_loader_has_no_broken_main_block(self):
+        source = (ROOT / 'core/loader.py').read_text()
+        self.assertNotIn('load_clients_from_csv()', source)
 
 
 if __name__ == '__main__':

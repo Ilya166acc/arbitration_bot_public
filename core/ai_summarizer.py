@@ -22,24 +22,51 @@ _gigachat_client_lock = threading.Lock()
 def _get_gigachat_client() -> GigaChat:
     """Возвращает единственный клиент GigaChat (ленивая инициализация).
 
-    verify_ssl_certs читается из окружения: если задан GIGACHAT_CA_BUNDLE
-    (путь к CA-бандлу, например сертификаты Минцифры), проверяем SSL по нему,
-    иначе — стандартная проверка (True). Никогда не отключаем проверку
-    молча (раньше было verify_ssl_certs=False).
+    GigaChat SDK проверяет SSL по certifi/requests, а не по системному
+    хранилищу контейнера. Поэтому CA-бандл (сертификаты Минцифры) нужно
+    передавать явно в ca_bundle_file — путь берётся из GIGACHAT_CA_BUNDLE
+    (на Bothost это /usr/local/share/ca-certificates/russian_trusted_root_ca.crt).
+
+    verify_ssl_certs получает только bool: строка-путь в этот аргумент больше
+    не передаётся (раньше путь молча трактовался как «истина»). Если бандл не
+    задан или файла нет — пишем WARNING и работаем с verify_ssl_certs=False,
+    иначе GigaChat был бы недоступен на Bothost.
     """
     global _gigachat_client
     if _gigachat_client is None:
         with _gigachat_client_lock:
             if _gigachat_client is None:
-                _gigachat_client = GigaChat(
-                    credentials=os.getenv("GIGACHAT_CREDENTIALS"),
-                    verify_ssl_certs=os.getenv("GIGACHAT_CA_BUNDLE", True),
-                )
+                credentials = os.getenv("GIGACHAT_CREDENTIALS")
+                ca_bundle = (os.getenv("GIGACHAT_CA_BUNDLE") or "").strip() or None
+
+                if ca_bundle and os.path.isfile(ca_bundle):
+                    logger.info(
+                        "🔐 GigaChat: SSL проверяется по CA-бандлу %s", ca_bundle
+                    )
+                    _gigachat_client = GigaChat(
+                        credentials=credentials,
+                        ca_bundle_file=ca_bundle,
+                        verify_ssl_certs=True,
+                    )
+                else:
+                    logger.warning(
+                        "⚠️ GigaChat: CA-бандл не найден (%s) — проверка SSL "
+                        "отключена (verify_ssl_certs=False). Задайте "
+                        "GIGACHAT_CA_BUNDLE с путём к сертификату Минцифры.",
+                        ca_bundle or "GIGACHAT_CA_BUNDLE не задан",
+                    )
+                    _gigachat_client = GigaChat(
+                        credentials=credentials,
+                        verify_ssl_certs=False,
+                    )
     return _gigachat_client
 
 
-def get_ai_summary(court, plaintiff, defendant, receipt_date) -> str | None:
+def get_ai_summary(court, plaintiff, defendant, receipt_date,
+                   claim_amount: str | None = None) -> str | None:
     """Возвращает краткое резюме судебного дела от GigaChat или None.
+
+    claim_amount (цена иска) добавляется в промпт только если известна.
 
     При любой ошибке (тайм-аут, 429 rate-limit, недоступность сервиса,
     неверные credentials, пустой ответ) возвращает None, а не строку-заглушку:
@@ -48,11 +75,14 @@ def get_ai_summary(court, plaintiff, defendant, receipt_date) -> str | None:
     """
     try:
         giga = _get_gigachat_client()
+        claim_part = ""
+        if claim_amount is not None and str(claim_amount).strip():
+            claim_part = f", Цена иска: {str(claim_amount).strip()}"
         prompt = (
-            "Ты — юридический ассистент. Составь краткое резюме (1-2 предложения) "
-            f"по судебному делу. Истец: {plaintiff}, Ответчик: {defendant}, "
-            f"Суд: {court}, Дата: {receipt_date}. Верни только текст резюме, "
-            "без выдумывания фактов."
+            f"Составь краткое резюме (1-2 предложения). Истец: {plaintiff}, "
+            f"Ответчик: {defendant}, Суд: {court}, Дата: {receipt_date}"
+            f"{claim_part}. Обязательно укажи цену иска, если она известна. "
+            "Верни только текст резюме, без лишних слов."
         )
         response = giga.chat(prompt)
         text = (response.choices[0].message.content or "").strip()

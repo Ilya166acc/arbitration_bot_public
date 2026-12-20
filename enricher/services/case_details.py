@@ -30,8 +30,49 @@ def fetch_case_html(case_url: str, cookies: dict, headers: dict, proxies: dict,
     return resp.text
 
 
+def _extract_claim_amount(soup) -> str | None:
+    """Достаёт «Цену иска» из карточки дела.
+
+    Сначала ищем узел с подписью «Цена иска» и берём значение из него самого
+    (после двоеточия) или из соседнего узла; если разметка незнакома —
+    fallback на регулярное выражение по тексту узла.
+    """
+    label_pattern = r'цена\s+иска'
+    value_pattern = r'цена\s+иска\s*[:\-—]?\s*([0-9][0-9\s\u00a0.,]*\s*(?:руб\S*|₽)?)'
+
+    def clean(raw: str) -> str:
+        # Схлопываем пробелы, срезаем мусорную пунктуацию по краям,
+        # но не трогаем «руб.» в конце значения.
+        return ' '.join(str(raw).split()).lstrip(' .,;').rstrip(' ,;')
+
+    for node in soup.find_all(['td', 'th', 'dt', 'dd', 'li', 'span', 'div', 'p']):
+        try:
+            text = node.get_text(' ', strip=True)
+        except Exception:
+            continue
+        if not text or len(text) > 160 or not re.search(label_pattern, text, re.IGNORECASE):
+            continue
+
+        match = re.search(value_pattern, text, re.IGNORECASE)
+        if match:
+            value = clean(match.group(1))
+            if value:
+                return value
+
+        sibling = node.find_next_sibling()
+        if sibling is not None:
+            value = clean(sibling.get_text(' ', strip=True))
+            if value and not re.search(label_pattern, value, re.IGNORECASE):
+                return value
+
+    return None
+
+
 def parse_case_details(html: str) -> dict:
     soup = BeautifulSoup(html, 'html.parser')
+
+    # Цена иска (используется в AI-резюме дела)
+    claim_amount = _extract_claim_amount(soup)
 
     # Длительность заседания: li.case-dur
     duration = None
@@ -103,6 +144,7 @@ def parse_case_details(html: str) -> dict:
 
     return {
         'duration': duration,
+        'claimAmount': claim_amount,
         'chronology': chronology,
         'article': article,
         'thirdParties': third_parties,

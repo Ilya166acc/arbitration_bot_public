@@ -50,15 +50,24 @@ _user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 _user_busy: dict[int, threading.Event] = defaultdict(threading.Event)
 
 
-def _check_in_thread(user_id: int):
+def _check_in_thread(user_id: int, override_days_back: int | None = None):
     """Выполняет блокирующую проверку и всегда снимает флаг занятости.
 
     Снимает флаг именно поток-исполнитель (finally), поэтому исключение или
     отмена ожидания со стороны event loop не оставляют проверку «залоченной»
     навсегда. CHECK_TIMEOUT_SECONDS передаётся в checker как дедлайн.
+
+    override_days_back передаётся только в режиме /check <N>: плановая
+    проверка и /check без аргумента идут по days_back клиента из БД.
     """
     try:
-        return check_all_clients(user_id, timeout_seconds=CHECK_TIMEOUT_SECONDS)
+        if override_days_back is None:
+            return check_all_clients(user_id, timeout_seconds=CHECK_TIMEOUT_SECONDS)
+        return check_all_clients(
+            user_id,
+            timeout_seconds=CHECK_TIMEOUT_SECONDS,
+            override_days_back=override_days_back,
+        )
     finally:
         busy = _user_busy.get(user_id)
         if busy is not None:
@@ -185,6 +194,7 @@ async def cmd_start(message: Message):
         f"👋 Здравствуйте, {html_value(message.from_user.full_name)}!\n\n"
         "Я — бот для мониторинга арбитражных дел.\n\n"
         "Что я умею:\n"
+        "• /add — добавить клиента\n"
         "• /clients — показать список клиентов\n"
         "• /check — запустить проверку вручную\n"
         "• /report — прислать последний отчёт\n"
@@ -200,10 +210,11 @@ async def cmd_help(message: Message):
         "📖 <b>Справка по командам</b>\n\n"
         "/start — приветствие\n"
         "/clients — список отслеживаемых клиентов\n"
-        "/add <code>&lt;ИНН&gt; [дни]</code> — добавить клиента\n"
+        "/add <code>&lt;ИНН&gt; &lt;Название&gt;</code> — добавить клиента\n"
         "/del <code>&lt;ИНН&gt;</code> — удалить клиента\n"
         "/load — загрузить клиентов из CSV\n"
-        "/check — запустить проверку сейчас\n"
+        "/check — только новые дела (за 30 дней)\n"
+        "/check <code>&lt;N&gt;</code> — все дела за последние N дней\n"
         "/report — последний отчёт\n"
         "/help — эта справка",
         parse_mode="HTML"
@@ -251,37 +262,41 @@ async def cmd_load(message: Message):
 @router.message(Command("add"))
 async def cmd_add(message: Message, command: CommandObject):
     user_id = message.from_user.id
-    args = (command.args or "").split()
-    
-    if not 1 <= len(args) <= 2:
+    raw = (command.args or "").strip()
+
+    if not raw:
         await message.answer(
-            "📝 <b>Формат:</b> <code>/add &lt;ИНН&gt; [дней]</code>\nПример: <code>/add 7707083893 30</code>",
+            "📝 <b>Формат:</b> <code>/add &lt;ИНН&gt; &lt;Название&gt;</code>\n"
+            "Пример: <code>/add 7707083893 ООО «Ромашка»</code>",
             parse_mode="HTML"
         )
         return
 
-    inn = args[0].strip()
-    days_back = 30
-    if len(args) > 1:
-        try:
-            days_back = int(args[1])
-        except ValueError:
-            await message.answer("❌ Период должен быть числом от 1 до 365.")
-            return
-    if not 1 <= days_back <= 365:
-        await message.answer("❌ Период должен быть от 1 до 365 дней.")
-        return
+    # Первое слово — ИНН, всё остальное — название (может содержать пробелы).
+    parts = raw.split(maxsplit=1)
+    inn = parts[0].strip()
+    name = " ".join(parts[1].split()).strip() if len(parts) > 1 else ""
 
     if not is_valid_inn(inn):
         await message.answer(f"❌ Неверный ИНН: <code>{html_value(inn)}</code>", parse_mode="HTML")
         return
 
-    auto_name = f"Клиент (ИНН {inn})"
+    # Обратная совместимость: /add <ИНН> без названия.
+    if not name:
+        name = f"Клиент (ИНН {inn})"
+
+    # Период пользователем не задаётся: в БД пишем 30 дней по умолчанию,
+    # а конкретный период задаётся при проверке (/check <N>).
+    days_back = 30
 
     # Одиночный INSERT в локальный SQLite занимает микросекунды —
     # ради него не стоит прыгать в поток; тяжёлый I/O вынесен отдельно.
-    if await asyncio.to_thread(add_client, user_id, inn, auto_name, days_back):
-        await message.answer(f"✅ Клиент добавлен: <b>{html_value(auto_name)}</b> (за {html_value(days_back)} дн.)", parse_mode="HTML")
+    if await asyncio.to_thread(add_client, user_id, inn, name, days_back):
+        await message.answer(
+            f"✅ Клиент добавлен: <b>{html_value(name)}</b> "
+            f"(ИНН <code>{html_value(inn)}</code>, за {html_value(days_back)} дн.)",
+            parse_mode="HTML"
+        )
     else:
         await message.answer(f"ℹ️ Клиент с ИНН <code>{html_value(inn)}</code> уже есть.", parse_mode="HTML")
 
@@ -312,8 +327,27 @@ async def cmd_del(message: Message, command: CommandObject):
 
 
 @router.message(Command("check"))
-async def cmd_check(message: Message):
+async def cmd_check(message: Message, command: CommandObject | None = None):
     user_id = message.from_user.id
+
+    # /check — только новые дела; /check <N> — все дела за последние N дней.
+    override_days_back = None
+    raw = (command.args or "").strip() if command is not None else ""
+    if raw:
+        tokens = raw.split()
+        if len(tokens) > 1 or not tokens[0].isdigit():
+            await message.answer(
+                "📝 <b>Формат:</b> <code>/check</code> — только новые дела,\n"
+                "<code>/check &lt;N&gt;</code> — все дела за последние N дней "
+                "(1–365).",
+                parse_mode="HTML"
+            )
+            return
+        override_days_back = int(tokens[0])
+        if not 1 <= override_days_back <= 365:
+            await message.answer("❌ Период должен быть от 1 до 365 дней.")
+            return
+
     lock = _user_locks[user_id]
     busy = _user_busy[user_id]
 
@@ -332,12 +366,18 @@ async def cmd_check(message: Message):
             return
 
         busy.set()
-        await message.answer("🔍 Запускаю проверку. Это может занять несколько минут...")
+        if override_days_back is None:
+            await message.answer("🔍 Запускаю проверку. Это может занять несколько минут...")
+        else:
+            await message.answer(
+                f"🔍 Запускаю проверку за {html_value(override_days_back)} дн. "
+                "Это может занять несколько минут..."
+            )
 
         loop = asyncio.get_running_loop()
         try:
             results, errors = await asyncio.wait_for(
-                loop.run_in_executor(_scrape_pool, _check_in_thread, user_id),
+                loop.run_in_executor(_scrape_pool, _check_in_thread, user_id, override_days_back),
                 timeout=CHECK_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
@@ -374,23 +414,39 @@ async def cmd_check(message: Message):
 
         if not results:
             if not errors:
-                await message.answer("✅ Проверка завершена. Новых дел не найдено.")
+                if override_days_back is None:
+                    await message.answer("✅ Проверка завершена. Новых дел не найдено.")
+                else:
+                    await message.answer(
+                        "✅ Проверка завершена. Дел за "
+                        f"{html_value(override_days_back)} дн. не найдено."
+                    )
             return
 
-        # Формируем отчет
-        text = format_new_cases_report(results)
+        # Формируем отчет: в режиме /check <N> в нём все дела за период.
+        if override_days_back is None:
+            text = format_new_cases_report(results)
+        else:
+            text = format_new_cases_report(
+                results,
+                f"🔔 <b>Все дела за {html_value(override_days_back)} дн.</b>",
+            )
 
         await send_long_message(message, text)
 
 
-def format_new_cases_report(results: dict) -> str:
+def format_new_cases_report(results: dict, title: str | None = None) -> str:
     """Форматирует отчёт о новых делах (общий для /check и планировщика).
 
     Включает AI-резюме дела; если ai_summary is None (GigaChat был
     недоступен, в БД сохранён NULL) — показывает «Резюме недоступно».
+
+    title: заголовок отчёта; для /check <N> передаётся «Все дела за N дн.».
     """
     total_new = sum(len(cases) for cases in results.values())
-    text = f"🔔 <b>Новые дела за проверку</b> (всего: {html_value(total_new)})\n\n"
+    if title is None:
+        title = "🔔 <b>Новые дела за проверку</b>"
+    text = f"{title} (всего: {html_value(total_new)})\n\n"
 
     for client_name, cases in results.items():
         text += f"👤 <b>{html_value(client_name)}</b>\n"
@@ -402,6 +458,9 @@ def format_new_cases_report(results: dict) -> str:
                 f"    Ответчик: {html_value(case['defendant'])}\n"
                 f"    Поступило: {html_value(case['receipt_date'])}\n"
             )
+            claim_amount = case.get("claim_amount")
+            if claim_amount:
+                text += f"    💰 Цена иска: {html_value(claim_amount)}\n"
             ai_summary = case.get("ai_summary")
             if ai_summary is not None:
                 text += f"    🤖 <b>Резюме ИИ:</b> {html_value(ai_summary)}\n"

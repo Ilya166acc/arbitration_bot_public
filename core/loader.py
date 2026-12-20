@@ -38,10 +38,3 @@ def load_clients_from_csv(user_id: int) -> dict:
         "errors": errors,
         "total_in_db": len(get_all_clients(user_id))
     }
-
-
-if __name__ == "__main__":
-    result = load_clients_from_csv()
-    print("📊 Результат загрузки:")
-    for key, value in result.items():
-        print(f"  {key}: {value}")

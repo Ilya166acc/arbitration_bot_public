@@ -6,3 +6,4 @@ gigachat==0.1.20
 requests[socks]==2.32.3
 beautifulsoup4==4.12.3
 playwright==1.48.0
+pdfminer.six==20231228

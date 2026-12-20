@@ -5,8 +5,8 @@ import sqlite3
 import time
 from typing import List, Dict
 
-from database.db import get_all_clients, case_exists, add_case
-from core.parser import fetch_cases_by_inn, CookieExpiredError
+from database.db import get_all_clients, get_cases_by_client, case_exists, add_case
+from core.parser import COOKIES_FILE, fetch_cases_by_inn, CookieExpiredError
 from core.ai_summarizer import get_ai_summary
 
 logger = logging.getLogger(__name__)
@@ -18,10 +18,88 @@ logger = logging.getLogger(__name__)
 DEFAULT_CHECK_TIMEOUT_SECONDS = int(os.getenv("CHECK_TIMEOUT_SECONDS", "450"))
 
 
+def _build_case_details_context():
+    """Готовит cookies/headers/proxies для загрузки карточки дела KAD.
+
+    Импорт enricher-модулей ленивый: цена иска — необязательное обогащение,
+    и отсутствие зависимостей (pdfminer/playwright) не должно ронять бота.
+    Возвращает None, если контекст собрать не удалось.
+    """
+    try:
+        from services.cases import build_cases_request
+        from services.cookies import load_cookies
+    except ImportError as e:
+        logger.warning("⚠️ Цена иска недоступна (нет enricher-зависимостей): %s", e)
+        return None
+
+    try:
+        _, headers, _, proxies = build_cases_request(page=1, count=1)
+    except Exception as e:
+        logger.warning("⚠️ Не удалось подготовить контекст карточки дела: %s", e)
+        return None
+
+    try:
+        cookies = load_cookies(COOKIES_FILE)
+    except Exception as e:
+        logger.warning("⚠️ Не удалось прочитать куки (%s): %s", COOKIES_FILE, e)
+        return None
+
+    return cookies, headers, proxies
+
+
+def _fetch_claim_amount(case_url, context) -> str | None:
+    """Достаёт «Цену иска» из карточки дела.
+
+    Любая ошибка (сеть, 451, разметка) не должна ломать обработку дела:
+    логируем предупреждение и возвращаем None.
+    """
+    if not case_url or context is None:
+        return None
+
+    try:
+        from services.case_details import fetch_case_html, parse_case_details
+    except ImportError as e:
+        logger.warning("⚠️ Цена иска недоступна (нет services.case_details): %s", e)
+        return None
+
+    cookies, headers, proxies = context
+    url = str(case_url).strip()
+    if url.startswith("/"):
+        url = "https://kad.arbitr.ru" + url
+
+    try:
+        html = fetch_case_html(url, cookies=cookies, headers=headers, proxies=proxies)
+        claim_amount = parse_case_details(html).get("claimAmount")
+    except Exception as e:
+        logger.warning("⚠️ Не удалось получить цену иска (%s): %s", url, e)
+        return None
+
+    if claim_amount:
+        logger.info("  💰 Цена иска (%s): %s", url, claim_amount)
+        return str(claim_amount)
+    return None
+
+
+def _case_data_from_row(case: dict, inn: str) -> Dict:
+    """Собирает запись дела из строки поиска KAD (без обращений к сайту)."""
+    return {
+        "case_number": case.get("caseNumber"),
+        "client_inn": inn,
+        "court": case.get("court") or "—",
+        "plaintiff": ", ".join(case.get("plaintiffs") or []),
+        "defendant": ", ".join(case.get("respondents") or []),
+        "claim_amount": None,
+        "receipt_date": case.get("date") or "—",
+        "url": case.get("caseUrl"),
+        "ai_summary": None,
+    }
+
+
 def check_all_clients(
     user_id: int,
     max_clients: int = 20,
     timeout_seconds: float | None = None,
+    override_days_back: int | None = None,
 ) -> tuple[Dict[str, List[Dict]], List[str]]:
     """
     Проверяет всех клиентов пользователя.
@@ -36,6 +114,11 @@ def check_all_clients(
     дедлайн вышел, проверка прерывается, а не идёт часами.
     max_clients по умолчанию 20 (было 200): при ~20-30 с на клиента
     запуск укладывается в ~7 минут.
+
+    override_days_back: режим /check <N>. Если задан, период берётся из
+    него (а не из clients.days_back), а в отчёт попадают ВСЕ найденные дела
+    за N дней, включая уже сохранённые в БД. Новые дела при этом всё равно
+    сохраняются, чтобы не появиться в отчёте повторно в будущем.
     """
     if timeout_seconds is None:
         timeout_seconds = DEFAULT_CHECK_TIMEOUT_SECONDS
@@ -44,6 +127,9 @@ def check_all_clients(
     clients = get_all_clients(user_id)
     result = {}
     errors = []
+
+    # Контекст для карточки дела (цена иска) собираем один раз на запуск.
+    details_context = _build_case_details_context()
 
     for index, client in enumerate(clients):
         # Строгий дедлайн: не начинаем нового клиента после истечения бюджета.
@@ -78,10 +164,16 @@ def check_all_clients(
             errors.append(f"Пропущен клиент без ИНН: {name}")
             continue
 
-        try:
-            days_back = int(client.get("days_back") or 30)
-        except (TypeError, ValueError):
-            days_back = 30
+        if override_days_back is not None:
+            try:
+                days_back = int(override_days_back)
+            except (TypeError, ValueError):
+                days_back = 30
+        else:
+            try:
+                days_back = int(client.get("days_back") or 30)
+            except (TypeError, ValueError):
+                days_back = 30
         # Период: не меньше одного дня и не больше года.
         days_back = min(max(days_back, 1), 365)
 
@@ -108,7 +200,21 @@ def check_all_clients(
 
             continue
 
-        new_cases = []
+        # Режим /check <N>: уже известные дела тоже показываем в отчёте,
+        # поэтому заранее читаем сохранённые данные (резюме, цена иска).
+        stored_cases: Dict[str, Dict] = {}
+        if override_days_back is not None:
+            try:
+                stored_cases = {
+                    case["case_number"]: case
+                    for case in get_cases_by_client(user_id, inn)
+                }
+            except sqlite3.Error as e:
+                logger.warning(
+                    "⚠️ Не удалось прочитать сохранённые дела (ИНН %s): %s", inn, e
+                )
+
+        report_cases = []
         for case in cases:
             if not isinstance(case, dict):
                 continue
@@ -121,22 +227,26 @@ def check_all_clients(
             # запись в БД) обёрнут в try/except sqlite3.Error: сбой БД по
             # одному делу не должен ронять проверку всего клиента.
             try:
-                # Если дело уже есть в базе — пропускаем
+                # Если дело уже есть в базе — пропускаем (режим /check),
+                # либо показываем в отчёте по данным из БД (режим /check <N>).
                 if case_exists(user_id, case_number):
+                    if override_days_back is not None:
+                        report_cases.append(
+                            stored_cases.get(case_number)
+                            or _case_data_from_row(case, inn)
+                        )
                     continue
 
                 # Собираем данные дела
-                case_data = {
-                    "case_number": case_number,
-                    "client_inn": inn,
-                    "court": case.get("court") or "—",
-                    "plaintiff": ", ".join(case.get("plaintiffs") or []),
-                    "defendant": ", ".join(case.get("respondents") or []),
-                    "claim_amount": None,
-                    "receipt_date": case.get("date") or "—",
-                    "url": case.get("caseUrl"),
-                    "ai_summary": None,
-                }
+                case_data = _case_data_from_row(case, inn)
+
+                # Цена иска из карточки дела (в результатах поиска её нет).
+                # Это дополнительный сетевой запрос на каждое новое дело,
+                # поэтому не тратим на него время после дедлайна.
+                if time.monotonic() <= deadline:
+                    case_data["claim_amount"] = _fetch_claim_amount(
+                        case_data["url"], details_context
+                    )
 
                 # AI-резюме нового дела (GigaChat). При недоступности
                 # сервиса get_ai_summary вернёт None, а не исключение —
@@ -146,12 +256,13 @@ def check_all_clients(
                     case_data["plaintiff"],
                     case_data["defendant"],
                     case_data["receipt_date"],
+                    case_data["claim_amount"],
                 )
                 case_data["ai_summary"] = ai_summary
 
                 # Сохраняем в базу и добавляем в список
                 if add_case(user_id, case_data):
-                    new_cases.append(case_data)
+                    report_cases.append(case_data)
                     logger.info(f"  ➕ Новое дело: {case_number}")
             except sqlite3.Error as e:
                 logger.error(
@@ -163,9 +274,9 @@ def check_all_clients(
                 )
                 continue
 
-        if new_cases:
+        if report_cases:
             # setdefault: у двух клиентов может совпадать название,
             # раньше вторая запись затирала результаты первой.
-            result.setdefault(name, []).extend(new_cases)
+            result.setdefault(name, []).extend(report_cases)
 
     return result, errors
