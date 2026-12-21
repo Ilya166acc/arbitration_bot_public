@@ -69,12 +69,17 @@ def _fetch_claim_amount(case_url, context) -> str | None:
 
     try:
         html = fetch_case_html(url, cookies=cookies, headers=headers, proxies=proxies)
-        claim_amount = parse_case_details(html).get("claimAmount")
+        details = parse_case_details(html) or {}
+        # parse_case_details отдаёт float в 'claim_amount' («Сумма
+        # исковых требований» с карточки); 'claimAmount' — legacy-ключ.
+        claim_amount = details.get("claim_amount")
+        if claim_amount is None:
+            claim_amount = details.get("claimAmount")
     except Exception as e:
         logger.warning("⚠️ Не удалось получить цену иска (%s): %s", url, e)
         return None
 
-    if claim_amount:
+    if claim_amount is not None and str(claim_amount).strip():
         logger.info("  💰 Цена иска (%s): %s", url, claim_amount)
         return str(claim_amount)
     return None

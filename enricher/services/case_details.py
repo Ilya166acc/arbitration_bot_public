@@ -37,8 +37,10 @@ def _extract_claim_amount(soup) -> str | None:
     (после двоеточия) или из соседнего узла; если разметка незнакома —
     fallback на регулярное выражение по тексту узла.
     """
-    label_pattern = r'цена\s+иска'
-    value_pattern = r'цена\s+иска\s*[:\-—]?\s*([0-9][0-9\s\u00a0.,]*\s*(?:руб\S*|₽)?)'
+    # На карточке дела KAD сумма иска указана не как «Цена иска», а в
+    # событии «Заявление»: «Сумма исковых требований 301088,24».
+    label_pattern = r'(?:цена\s+иска|сумма\s+исковых\s+требований)'
+    value_pattern = r'(?:цена\s+иска|сумма\s+исковых\s+требований)\s*[:\-—]?\s*([0-9][0-9\s\u00a0.,]*\s*(?:руб\S*|₽)?)'
 
     def clean(raw: str) -> str:
         # Схлопываем пробелы, срезаем мусорную пунктуацию по краям,
@@ -71,8 +73,57 @@ def _extract_claim_amount(soup) -> str | None:
 def parse_case_details(html: str) -> dict:
     soup = BeautifulSoup(html, 'html.parser')
 
-    # Цена иска (используется в AI-резюме дела)
-    claim_amount = _extract_claim_amount(soup)
+    # Цена иска (используется в AI-резюме дела).
+    # На вкладке «Карточки» KAD сумма лежит в событии «Заявление»:
+    # «Заявление № б/н от 10.11.2026 . Сумма исковых требований 301088,24».
+    # Раньше искалась только подпись «Цена иска», которой на карточке
+    # нет, поэтому claim_amount всегда был None и AI писал
+    # «цена иска неизвестна».
+    def _normalize_to_float(raw):
+        if raw is None:
+            return None
+        normalized = re.sub(r'[\s\u00a0]', '', str(raw)).replace(',', '.')
+        normalized = re.sub(r'(?:руб\.?|₽)$', '', normalized, flags=re.IGNORECASE)
+        if not normalized.strip(' .'):
+            return None
+        try:
+            return float(normalized)
+        except (TypeError, ValueError):
+            return None
+
+    claim_amount = None
+    html_text = html or ''
+    match = re.search(
+        r"Сумма исковых требований\s*([\d\s\xa0]+(?:[.,]\d+)?)",
+        html_text, re.IGNORECASE,
+    )
+    if not match:
+        # В сыром HTML сумма может быть разорвана тегами или &nbsp; —
+        # тогда ищем по уже распарсенному тексту карточки.
+        match = re.search(
+            r"Сумма исковых требований\s*([\d\s\xa0]+(?:[.,]\d+)?)",
+            soup.get_text(' ', strip=True), re.IGNORECASE,
+        )
+    if match:
+        claim_amount = _normalize_to_float(match.group(1))
+
+    if claim_amount is None:
+        # Fallback: числовые поля ClaimSum/claimSum/claim_amount в HTML/JSON.
+        for field in ('ClaimSum', 'claimSum', 'claim_amount', 'claimAmount'):
+            json_match = re.search(
+                r'["\']?' + field + r'["\']?\s*[:=]\s*["\']?\s*'
+                r'([\d][\d\s\xa0]*(?:[.,]\d+)?)',
+                html_text, re.IGNORECASE,
+            )
+            if json_match:
+                claim_amount = _normalize_to_float(json_match.group(1))
+                if claim_amount is not None:
+                    break
+
+    # Legacy-подпись «Цена иска» (строковое значение сохранялось раньше).
+    legacy_claim_amount = _extract_claim_amount(soup)
+    if claim_amount is None and legacy_claim_amount:
+        claim_amount = _normalize_to_float(legacy_claim_amount)
 
     # Длительность заседания: li.case-dur
     duration = None
@@ -144,7 +195,11 @@ def parse_case_details(html: str) -> dict:
 
     return {
         'duration': duration,
-        'claimAmount': claim_amount,
+        # 'claim_amount' — float|None (сумма исковых требований);
+        # 'claimAmount' оставлен для обратной совместимости: то же
+        # число, а если его распарсить не удалось — legacy-строка.
+        'claim_amount': claim_amount,
+        'claimAmount': claim_amount if claim_amount is not None else legacy_claim_amount,
         'chronology': chronology,
         'article': article,
         'thirdParties': third_parties,
