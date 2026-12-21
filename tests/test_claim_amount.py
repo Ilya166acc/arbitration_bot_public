@@ -139,6 +139,55 @@ class SumIskovykhTrebovaniyTests(unittest.TestCase):
                 html = f"<html><body><script>{payload}</script></body></html>"
                 self.assertEqual(self.parse(html)["claim_amount"], 301088.24)
 
+    def test_instance_documents_json_chronology(self):
+        # InstanceDocumentsPage: хронология инстанции приходит JSON'ом
+        # (Result.Items[]), сумма — в AdditionalInfo «Искового заявления».
+        payload = {
+            "Success": True,
+            "Result": {
+                "InstanceId": "18f27000-830a-414c-9938-e59197b51ca0",
+                "Items": [
+                    {"DecisionTypeName": "Определение",
+                     "AdditionalInfo": "Штрихкод 0032192223"},
+                    {"DecisionTypeName": "Заявление",
+                     "AdditionalInfo": "Заявление № б/н от 10.12.2026 .",
+                     "ContentTypes": ["Заявление о зачете"]},
+                    {"DecisionTypeName": "Заявление",
+                     "AdditionalInfo": "Заявление № б/н от 10.12.2026 . Сумма исковых требований 106470,21",
+                     "ContentTypes": ["Исковое заявление"]},
+                ],
+            },
+        }
+        import json as _json
+
+        self.assertEqual(
+            self.parse(_json.dumps(payload, ensure_ascii=False))["claim_amount"],
+            106470.21,
+        )
+        # Экранированная кириллица (\uXXXX) — как в реальном JSON-ответе.
+        self.assertEqual(
+            self.parse(_json.dumps(payload, ensure_ascii=True))["claim_amount"],
+            106470.21,
+        )
+
+    def test_instance_documents_json_skips_other_statement(self):
+        # «Заявление о зачете» без суммы стоит раньше «Искового» —
+        # превью-сумму чужого события брать нельзя.
+        payload = {
+            "Result": {"Items": [
+                {"ContentTypes": ["Заявление о зачете"],
+                 "AdditionalInfo": "Сумма исковых требований 999 999,99"},
+                {"ContentTypes": ["Исковое заявление"],
+                 "AdditionalInfo": "Заявление № б/н от 10.11.2026 . Сумма исковых требований 301088,24"},
+            ]}
+        }
+        import json as _json
+
+        self.assertEqual(
+            self.parse(_json.dumps(payload, ensure_ascii=False))["claim_amount"],
+            301088.24,
+        )
+
 
 class FetchCaseHtmlVerifyTests(unittest.TestCase):
     """Карточка должна качаться с тем же CA-бандлом, что и поиск."""
@@ -170,6 +219,68 @@ class FetchCaseHtmlVerifyTests(unittest.TestCase):
         html = ns["fetch_case_html"]("https://kad.arbitr.ru/Card/1", {}, {}, None)
         self.assertEqual(html, "<html>card</html>")
         self.assertEqual(calls["verify"], "/path/to/russian_ca.crt")
+
+    def test_fetch_case_html_decodes_bytes_as_utf8(self):
+        # resp.text при отсутствующем charset может дать mojibake —
+        # тело декодируется из байтов самими функциями fetch_*.
+        calls = {}
+
+        class FakeResponse:
+            content = "<html>Сумма исковых требований 106470,21</html>".encode("utf-8")
+            text = "mojibake"
+
+            def raise_for_status(self):
+                pass
+
+        class FakeSession:
+            def get(self, url, **kwargs):
+                calls["url"] = url
+                calls.update(kwargs)
+                return FakeResponse()
+
+        ns = functions(
+            "enricher/services/case_details.py", {"fetch_case_html"},
+            session=FakeSession(), DEFAULT_TIMEOUT=(1, 2), SSL_VERIFY=True,
+            requests=SimpleNamespace(HTTPError=type("HTTPError", (Exception,), {})),
+        )
+        html = ns["fetch_case_html"]("https://kad.arbitr.ru/Card/1", {}, {}, None)
+        self.assertIn("Сумма исковых требований", html)
+
+    def test_fetch_case_chronology_hits_instance_documents_page(self):
+        calls = {}
+
+        class FakeResponse:
+            content = b'{"Result": {"Items": []}}'
+            text = "{}"
+
+            def status_code(self):
+                return 200
+
+            def raise_for_status(self):
+                pass
+
+        class FakeSession:
+            def get(self, url, **kwargs):
+                calls["url"] = url
+                calls.update(kwargs)
+                return FakeResponse()
+
+        ns = functions(
+            "enricher/services/case_details.py", {"fetch_case_chronology"},
+            session=FakeSession(), DEFAULT_TIMEOUT=(1, 2),
+            SSL_VERIFY="/path/to/russian_ca.crt",
+            requests=SimpleNamespace(HTTPError=type("HTTPError", (Exception,), {})),
+        )
+        text = ns["fetch_case_chronology"](
+            "8868eb7f-a7d2-4b12-ac6c-a9aef2ab9856",
+            "18f27000-830a-414c-9938-e59197b51ca0",
+            {"session": "x"}, {}, None,
+        )
+        self.assertEqual(calls["url"], "https://kad.arbitr.ru/Kad/InstanceDocumentsPage")
+        self.assertEqual(calls["params"]["caseId"], "8868eb7f-a7d2-4b12-ac6c-a9aef2ab9856")
+        self.assertEqual(calls["params"]["id"], "18f27000-830a-414c-9938-e59197b51ca0")
+        self.assertEqual(calls["verify"], "/path/to/russian_ca.crt")
+        self.assertTrue(text.startswith("{"))
 
 
 class AiSummaryClaimAmountTests(unittest.TestCase):
@@ -364,6 +475,51 @@ class FetchClaimAmountTests(unittest.TestCase):
         self.assertEqual(fetch_ctxs, [("cookies", {}, None)])
         self.assertEqual(results["A"][0]["claim_amount"], "106470.21")
         self.assertEqual(ai_claims, ["106470.21"])
+
+    def test_chronology_fallback_when_card_has_no_label(self):
+        # Начальный HTML карточки без хронологии (label_present=False) —
+        # сумма добирается из InstanceDocumentsPage тем же контекстом.
+        self.details.fetch_case_html = lambda url, **kw: (
+            '<html><input class="js-instanceId" '
+            'value="18f27000-830a-414c-9938-e59197b51ca0"></html>'
+        )
+        self.details.parse_case_details = lambda html: (
+            {"claim_amount": 106470.21}
+            if "Исковое заявление" in (html or "") or "106470" in (html or "")
+            else {"claim_amount": None}
+        )
+        chrono_calls = []
+
+        def fake_chronology(case_id, instance_id, cookies, headers, proxies):
+            chrono_calls.append((case_id, instance_id, cookies))
+            return "Заявление № б/н от 10.12.2026 . Сумма исковых требований 106470,21"
+
+        self.details.fetch_case_chronology = fake_chronology
+        result = self.ns["_fetch_claim_amount"](
+            "/Card/8868eb7f-a7d2-4b12-ac6c-a9aef2ab9856", ({"session": "x"}, {}, None)
+        )
+        self.assertEqual(result, "106470.21")
+        self.assertEqual(chrono_calls[0][0], "8868eb7f-a7d2-4b12-ac6c-a9aef2ab9856")
+        self.assertEqual(chrono_calls[0][1], "18f27000-830a-414c-9938-e59197b51ca0")
+        self.assertEqual(chrono_calls[0][2], {"session": "x"})
+
+    def test_chronology_fetch_error_keeps_none_not_raise(self):
+        self.details.fetch_case_html = lambda url, **kw: (
+            '<html><input class="js-instanceId" '
+            'value="18f27000-830a-414c-9938-e59197b51ca0"></html>'
+        )
+        self.details.parse_case_details = lambda html: {"claim_amount": None}
+
+        def boom_chrono(case_id, instance_id, cookies, headers, proxies):
+            raise RuntimeError("451")
+
+        self.details.fetch_case_chronology = boom_chrono
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(
+                self.ns["_fetch_claim_amount"](
+                    "/Card/8868eb7f-a7d2-4b12-ac6c-a9aef2ab9856", ({"session": "x"}, {}, None)
+                )
+            )
 
     def test_parse_error_returns_none_not_raise(self):
         def boom(html):

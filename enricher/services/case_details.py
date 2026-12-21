@@ -41,13 +41,76 @@ def fetch_case_html(case_url: str, cookies: dict, headers: dict, proxies: dict,
             print("----------------------------------------")
             raise RuntimeError("HTTP 451 while fetching case details")
         raise
+    # Декодируем тело сами (UTF-8, fallback CP1251): resp.text при
+    # отсутствующем charset может дать mojibake, и тогда фраза
+    # «Сумма исковых требований» в уже полученной строке не найдётся.
+    _content = getattr(resp, "content", None)
+    if isinstance(_content, (bytes, bytearray)):
+        try:
+            text = bytes(_content).decode("utf-8")
+        except UnicodeDecodeError:
+            text = bytes(_content).decode("cp1251", errors="replace")
+    else:
+        text = resp.text or ""
     _log = globals().get("logger")
     if _log is not None:
         _log.info(
             "fetch_case_html: HTTP %s, %d байт (%s)",
-            getattr(resp, "status_code", None), len(resp.text or ""), case_url,
+            getattr(resp, "status_code", None), len(text or ""), case_url,
         )
-    return resp.text
+    return text
+
+
+def fetch_case_chronology(case_id: str, instance_id: str, cookies: dict, headers: dict, proxies: dict,
+                          timeout: float | tuple[float, float] | None = None) -> str:
+    """Загружает хронологию инстанции отдельным AJAX-запросом.
+
+    Начальный HTML карточки (fetch_case_html) хронологию не содержит:
+    в браузере её подгружает kad_card.js — showInstantionSuccess
+    рендерит ответ через шаблон #cardChrono ({{each Result}} по
+    Result.Items). Тот же JSON отдаёт
+    GET /Kad/InstanceDocumentsPage?id=<instanceId>&caseId=<caseId>
+    &perPage=30&page=1. У события «Исковое заявление» поле
+    AdditionalInfo содержит «Заявление № … Сумма исковых требований …».
+    """
+    timeout = timeout or DEFAULT_TIMEOUT
+    ssl_verify = globals().get("SSL_VERIFY", True)
+    req_headers = dict(headers or {})
+    req_headers.setdefault("Accept", "application/json, text/javascript, */*")
+    req_headers["X-Requested-With"] = "XMLHttpRequest"
+    if case_id:
+        req_headers.setdefault("Referer", f"https://kad.arbitr.ru/Card/{case_id}")
+    try:
+        resp = session.get(
+            "https://kad.arbitr.ru/Kad/InstanceDocumentsPage",
+            params={"id": instance_id, "caseId": case_id, "perPage": 30, "page": 1},
+            cookies=cookies, headers=req_headers, proxies=proxies,
+            timeout=timeout, verify=ssl_verify,
+        )
+        resp.raise_for_status()
+    except requests.HTTPError as e:
+        status = getattr(getattr(e, 'response', None), 'status_code', None)
+        if status == 451:
+            print("----------------------------------------")
+            print("HTTP 451 from kad.arbitr.ru. Запустите обновление кук: python main.py --mode update-cookies")
+            print("----------------------------------------")
+            raise RuntimeError("HTTP 451 while fetching case chronology")
+        raise
+    _content = getattr(resp, "content", None)
+    if isinstance(_content, (bytes, bytearray)):
+        try:
+            text = bytes(_content).decode("utf-8")
+        except UnicodeDecodeError:
+            text = bytes(_content).decode("cp1251", errors="replace")
+    else:
+        text = resp.text or ""
+    _log = globals().get("logger")
+    if _log is not None:
+        _log.info(
+            "fetch_case_chronology: HTTP %s, %d байт (caseId=%s, instanceId=%s)",
+            getattr(resp, "status_code", None), len(text or ""), case_id, instance_id,
+        )
+    return text
 
 
 def _extract_claim_amount(soup) -> str | None:
@@ -111,6 +174,115 @@ def parse_case_details(html: str) -> dict:
         except (TypeError, ValueError):
             return None
 
+    def _claim_from_text(text):
+        if not text:
+            return None
+        candidates = [text]
+        stripped = re.sub(r'<[^>]+>', ' ', text)
+        if stripped != text:
+            candidates.append(stripped)
+        for candidate in candidates:
+            match = re.search(
+                r"Сумма исковых требований\s*([\d\s\xa0]+(?:[.,]\d+)?)",
+                candidate, re.IGNORECASE,
+            ) or re.search(
+                r"Сумма исковых требований\s*[:\-—]?\s*([\d\s\xa0]+(?:[.,]\d+)?)",
+                candidate, re.IGNORECASE,
+            )
+            if match:
+                return _normalize_to_float(match.group(1))
+        return None
+
+    def _decoded_variants(text):
+        # Варианты текста после раскодирования \uXXXX-escapes, HTML-сущностей
+        # (&nbsp; и т.п.) и mojibake (UTF-8, прочитанный как latin-1/cp1251):
+        # хронология может прийти JSON-строкой с экранированной кириллицей.
+        variants = []
+        if not text:
+            return variants
+        try:
+            decoded = re.sub(
+                r'\\u([0-9a-fA-F]{4})',
+                lambda m: chr(int(m.group(1), 16)), text,
+            )
+        except Exception:
+            decoded = text
+        if decoded != text:
+            variants.append(decoded)
+        try:
+            import html as _html_module
+
+            unescaped = _html_module.unescape(decoded)
+            if unescaped != decoded and unescaped not in variants:
+                variants.append(unescaped)
+        except Exception:
+            pass
+        for enc in ("latin-1", "cp1251"):
+            try:
+                fixed = text.encode(enc).decode("utf-8")
+            except Exception:
+                continue
+            if fixed != text and fixed not in variants:
+                variants.append(fixed)
+        return variants
+
+    def _claim_from_json(data_text):
+        # Ответ InstanceDocumentsPage: {"Result": {"Items": [...]}}, у
+        # события «Исковое заявление» сумма — в AdditionalInfo.
+        stripped = (data_text or "").strip()
+        if stripped[:1] not in ("{", "["):
+            return None
+        try:
+            import json as _json
+
+            data = _json.loads(stripped)
+        except Exception:
+            return None
+        items = []
+
+        def _walk(node):
+            if isinstance(node, dict):
+                if "AdditionalInfo" in node or "additionalInfo" in node:
+                    items.append(node)
+                for value in node.values():
+                    _walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    _walk(value)
+
+        _walk(data)
+
+        def _label(item):
+            parts = []
+            for key in ("DecisionTypeName", "DocumentTypeName", "Name", "EventTypeName"):
+                if item.get(key):
+                    parts.append(str(item[key]))
+            for key in ("ContentTypes", "contentTypes"):
+                content_types = item.get(key)
+                if isinstance(content_types, list):
+                    parts.extend(str(x) for x in content_types)
+                elif content_types:
+                    parts.append(str(content_types))
+            return " ".join(parts)
+
+        for want_iskovoe in (True, False):
+            for item in items:
+                if want_iskovoe and "Исковое заявление" not in _label(item):
+                    continue
+                for key in ("AdditionalInfo", "additionalInfo"):
+                    info = item.get(key)
+                    if not info:
+                        continue
+                    value = _claim_from_text(str(info))
+                    if value is None:
+                        for variant in _decoded_variants(str(info)):
+                            value = _claim_from_text(variant)
+                            if value is not None:
+                                break
+                    if value is not None:
+                        return value
+        return None
+
     claim_amount = None
     html_text = html or ''
 
@@ -147,6 +319,23 @@ def parse_case_details(html: str) -> dict:
             )
             if _match:
                 claim_amount = _normalize_to_float(_match.group(1))
+                break
+
+    if claim_amount is None:
+        # JSON хронологии (InstanceDocumentsPage) — целиком или в <script>.
+        claim_amount = _claim_from_json(html_text)
+
+    if claim_amount is None:
+        # Экранированная кириллица (\u0421\u0443…) или mojibake в сыром тексте.
+        for _variant in _decoded_variants(html_text):
+            claim_amount = _claim_from_text(_variant)
+            if claim_amount is not None:
+                break
+
+    if claim_amount is None:
+        for _variant in _decoded_variants(soup.get_text(' ', strip=True)):
+            claim_amount = _claim_from_text(_variant)
+            if claim_amount is not None:
                 break
 
     if claim_amount is None:

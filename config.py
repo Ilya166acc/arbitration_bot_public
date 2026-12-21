@@ -48,8 +48,10 @@ COOKIE_REFRESH_TIMEOUT = int(os.getenv("COOKIE_REFRESH_TIMEOUT", "120"))
 GIGACHAT_MODEL = "GigaChat"  # Lite-версия, бесплатная
 GIGACHAT_TEMPERATURE = 0.1    # Чем ниже — тем строже и предсказуемее
 # Путь к CA-бандлу для проверки SSL GigaChat (например, сертификаты Минцифры).
-# Если не задан — стандартная проверка (True). См. core/ai_summarizer.py.
-GIGACHAT_CA_BUNDLE = os.getenv("GIGACHAT_CA_BUNDLE") or None
+# Dockerfile задаёт KAD_CA_BUNDLE и не задаёт GIGACHAT_CA_BUNDLE — fallback
+# на KAD_CA_BUNDLE (тот же сертификат Минцифры). Если бандл не задан —
+# стандартная проверка (True). См. core/ai_summarizer.py.
+GIGACHAT_CA_BUNDLE = os.getenv("GIGACHAT_CA_BUNDLE") or os.getenv("KAD_CA_BUNDLE") or None
 
 # === Логирование ===
 LOG_LEVEL = "INFO"

@@ -37,7 +37,10 @@ def _get_gigachat_client() -> GigaChat:
         with _gigachat_client_lock:
             if _gigachat_client is None:
                 credentials = os.getenv("GIGACHAT_CREDENTIALS")
-                ca_bundle = (os.getenv("GIGACHAT_CA_BUNDLE") or "").strip() or None
+                # Dockerfile ставит KAD_CA_BUNDLE, но не GIGACHAT_CA_BUNDLE;
+                # GigaChat ходит на тот же Минцифры-хост — используем
+                # KAD_CA_BUNDLE как fallback-путь к тому же сертификату.
+                ca_bundle = (os.getenv("GIGACHAT_CA_BUNDLE") or "").strip() or (os.getenv("KAD_CA_BUNDLE") or "").strip() or None
 
                 if ca_bundle and os.path.isfile(ca_bundle):
                     logger.info(
@@ -52,7 +55,8 @@ def _get_gigachat_client() -> GigaChat:
                     logger.warning(
                         "⚠️ GigaChat: CA-бандл не найден (%s) — проверка SSL "
                         "отключена (verify_ssl_certs=False). Задайте "
-                        "GIGACHAT_CA_BUNDLE с путём к сертификату Минцифры.",
+                        "GIGACHAT_CA_BUNDLE (или KAD_CA_BUNDLE) с путём к "
+                        "сертификату Минцифры.",
                         ca_bundle or "GIGACHAT_CA_BUNDLE не задан",
                     )
                     _gigachat_client = GigaChat(

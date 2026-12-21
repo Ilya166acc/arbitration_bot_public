@@ -87,6 +87,8 @@ def _fetch_claim_amount(case_url, context) -> str | None:
     Любая ошибка (сеть, 451, разметка) не должна ломать обработку дела:
     логируем предупреждение и возвращаем None.
     """
+    import re as _re
+
     if not case_url:
         logger.warning(
             "⚠️ Цена иска не получена: case_url=%r, context=%s",
@@ -148,6 +150,48 @@ def _fetch_claim_amount(case_url, context) -> str | None:
         logger.debug(
             "parse_case_details(%s): claim_amount=%r", url, claim_amount
         )
+        if claim_amount is None:
+            # В начальном HTML карточки хронологии нет (её в браузере
+            # подгружает kad_card.js из InstanceDocumentsPage) — там
+            # и лежит «Сумма исковых требований» у «Искового заявления».
+            _case_match = _re.search(r"/Card/([0-9A-Za-z-]{36})", url)
+            _instance_match = (
+                _re.search(r'js-instanceId"[^>]*value="([^"]+)"', html or "")
+                or _re.search(r'value="([^"]+)"[^>]*js-instanceId', html or "")
+                or _re.search(r'b-chrono-item-header[^>]*data-id="([^"]+)"', html or "")
+            )
+            if _case_match and _instance_match:
+                _chrono_fetch = None
+                try:
+                    from services.case_details import fetch_case_chronology as _chrono_fetch
+                except Exception:
+                    _chrono_fetch = None
+                if _chrono_fetch is not None:
+                    try:
+                        _chrono_text = _chrono_fetch(
+                            _case_match.group(1), _instance_match.group(1),
+                            cookies, headers, proxies,
+                        )
+                        logger.info(
+                            "fetch_case_chronology(%s, instance=%s): "
+                            "получено %d байт хронологии",
+                            _case_match.group(1), _instance_match.group(1),
+                            len(_chrono_text or ""),
+                        )
+                        _chrono_details = parse_case_details(_chrono_text) or {}
+                        if _chrono_details.get("claim_amount") is not None:
+                            claim_amount = _chrono_details.get("claim_amount")
+                        else:
+                            claim_amount = _chrono_details.get("claimAmount")
+                        logger.debug(
+                            "parse_case_details(хронология %s): claim_amount=%r",
+                            url, claim_amount,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "⚠️ Не удалось получить хронологию для цены иска (%s): %s",
+                            url, e,
+                        )
     except Exception as e:
         logger.warning("⚠️ Не удалось получить цену иска (%s): %s", url, e)
         return None
@@ -158,12 +202,32 @@ def _fetch_claim_amount(case_url, context) -> str | None:
     # Карточка скачалась, но сумма не извлеклась — раньше это было
     # молчаливое None без следа в логах. Логируем минимум для
     # диагностики (размер HTML и наличие подписи), сам HTML не пишем.
+    _label_present = (
+        "Сумма исковых требований" in (html or "") or "ClaimSum" in (html or "")
+    )
     logger.warning(
         "⚠️ Цена иска не извлечена (%s): claim_amount=None, "
         "html_len=%d, label_present=%s",
-        url, len(html or ""),
-        "Сумма исковых требований" in (html or "") or "ClaimSum" in (html or ""),
+        url, len(html or ""), _label_present,
     )
+    if not _label_present:
+        # Диагностика для prod: что реально пришло в HTML —
+        # фрагмент вокруг b-chrono/additional-info либо начало.
+        _source = html or ""
+        _pos = _source.find("b-chrono")
+        if _pos < 0:
+            _pos = _source.find("additional-info")
+        if _pos >= 0:
+            logger.debug(
+                "fetch_case_html(%s): контекст вокруг b-chrono/"
+                "additional-info: %r",
+                url, _source[max(0, _pos - 250):_pos + 250],
+            )
+        else:
+            logger.debug(
+                "fetch_case_html(%s): начало HTML: %r",
+                url, _source[:500],
+            )
     return None
 
 
