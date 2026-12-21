@@ -21,9 +21,17 @@ DEFAULT_CHECK_TIMEOUT_SECONDS = int(os.getenv("CHECK_TIMEOUT_SECONDS", "450"))
 def _build_case_details_context():
     """Готовит cookies/headers/proxies для загрузки карточки дела KAD.
 
+    Контекст — ТОТ ЖЕ, что у поиска дел (services.cases.get_cases):
+    cookies из того же файла (COOKIES_FILE, в Docker
+    /app/enricher/cookies.json), headers/proxies — из
+    build_cases_request (headers оттуда, proxies — из
+    config.PROXY_URL через parse_proxy_url внутри cases.py).
+
     Импорт enricher-модулей ленивый: цена иска — необязательное обогащение,
     и отсутствие зависимостей (pdfminer/playwright) не должно ронять бота.
-    Возвращает None, если контекст собрать не удалось.
+    Возвращает None, если контекст собрать не удалось (куки ещё не
+    созданы — вызывающий код перестраивает контекст лениво перед
+    карточкой дела, после того как поиск обновил куки).
     """
     try:
         from services.cases import build_cases_request
@@ -35,12 +43,38 @@ def _build_case_details_context():
     try:
         _, headers, _, proxies = build_cases_request(page=1, count=1)
     except Exception as e:
-        logger.warning("⚠️ Не удалось подготовить контекст карточки дела: %s", e)
-        return None
+        # Не сдаёмся из-за сборки поискового payload: заголовки для
+        # карточки те же, что в build_cases_request, а прокси пробуем
+        # достать напрямую из config.PROXY_URL.
+        logger.warning(
+            "⚠️ build_cases_request не сработал (%s) — fallback "
+            "headers/proxies для карточки дела",
+            e,
+        )
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Content-Type': 'application/json',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+            'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+            'Cache-Control': 'no-cache',
+            'Host': 'kad.arbitr.ru',
+        }
+        proxies = None
+        try:
+            from config import PROXY_URL
+            from core.proxy import parse_proxy_url
+
+            proxy_settings = parse_proxy_url(PROXY_URL)
+            proxies = proxy_settings.as_requests() if proxy_settings else None
+        except Exception:
+            proxies = None
 
     try:
         cookies = load_cookies(COOKIES_FILE)
     except Exception as e:
+        # cookies.json может ещё не существовать на старте проверки:
+        # fetch_cases_by_inn обновит куки при поиске, а контекст
+        # перестроится лениво перед первой карточкой (см. ниже).
         logger.warning("⚠️ Не удалось прочитать куки (%s): %s", COOKIES_FILE, e)
         return None
 
@@ -53,14 +87,37 @@ def _fetch_claim_amount(case_url, context) -> str | None:
     Любая ошибка (сеть, 451, разметка) не должна ломать обработку дела:
     логируем предупреждение и возвращаем None.
     """
-    if not case_url or context is None:
-        # Раньше эта ветка была молчаливой: по логам было не отличить
-        # «нет контекста (куки/прокси)» от «карточка не распарсилась».
+    if not case_url:
         logger.warning(
             "⚠️ Цена иска не получена: case_url=%r, context=%s",
             case_url, "задан" if context is not None else "None",
         )
         return None
+
+    if context is None:
+        # Контекст, собранный в начале проверки, мог не собраться
+        # (например, cookies.json ещё не было — поиск создаст/обновит
+        # его позже). Не сдаёмся с context=None: перестраиваем его
+        # прямо перед загрузкой карточки, тем же способом, что и
+        # для поиска (тот же файл кук, build_cases_request).
+        # globals().get — при AST-извлечении функции в тестах без
+        # _build_case_details_context в namespace просто вернём None.
+        builder = globals().get("_build_case_details_context")
+        if callable(builder):
+            try:
+                context = builder()
+            except Exception as e:
+                logger.warning(
+                    "⚠️ Перестройка контекста карточки дела не удалась: %s", e
+                )
+                context = None
+        if context is None:
+            logger.warning(
+                "⚠️ Цена иска не получена: case_url=%r, context=None "
+                "(контекст карточки дела не собран: куки/headers/proxies)",
+                case_url,
+            )
+            return None
 
     try:
         from services.case_details import fetch_case_html, parse_case_details
@@ -77,8 +134,9 @@ def _fetch_claim_amount(case_url, context) -> str | None:
     claim_amount = None
     try:
         html = fetch_case_html(url, cookies=cookies, headers=headers, proxies=proxies)
-        logger.debug(
-            "fetch_case_html(%s): получено %d байт карточки",
+        # HTTP-статус логирует fetch_case_html; здесь — длина карточки.
+        logger.info(
+            "fetch_case_html(%s): получено %d байт HTML карточки",
             url, len(html or ""),
         )
         details = parse_case_details(html) or {}
@@ -273,6 +331,17 @@ def check_all_clients(
                 # Это дополнительный сетевой запрос на каждое новое дело,
                 # поэтому не тратим на него время после дедлайна.
                 if time.monotonic() <= deadline:
+                    # Контекст карточки — тот же, что у поиска: куки из
+                    # COOKIES_FILE, headers/proxies из build_cases_request.
+                    # Если в начале проверки контекст не собрался
+                    # (details_context=None — например, cookies.json ещё
+                    # не было и поиск создаст его при refresh_cookies),
+                    # перестраиваем его прямо здесь, а не тащим None
+                    # через все дела запуска.
+                    if details_context is None or not details_context[0]:
+                        rebuilt_context = _build_case_details_context()
+                        if rebuilt_context is not None:
+                            details_context = rebuilt_context
                     case_data["claim_amount"] = _fetch_claim_amount(
                         case_data["url"], details_context
                     )

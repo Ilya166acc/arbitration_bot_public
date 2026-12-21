@@ -43,7 +43,10 @@ def fetch_case_html(case_url: str, cookies: dict, headers: dict, proxies: dict,
         raise
     _log = globals().get("logger")
     if _log is not None:
-        _log.debug("fetch_case_html: %s -> %d байт", case_url, len(resp.text or ""))
+        _log.info(
+            "fetch_case_html: HTTP %s, %d байт (%s)",
+            getattr(resp, "status_code", None), len(resp.text or ""), case_url,
+        )
     return resp.text
 
 
@@ -110,19 +113,56 @@ def parse_case_details(html: str) -> dict:
 
     claim_amount = None
     html_text = html or ''
-    match = re.search(
-        r"Сумма исковых требований\s*([\d\s\xa0]+(?:[.,]\d+)?)",
-        html_text, re.IGNORECASE,
-    )
-    if not match:
-        # В сыром HTML сумма может быть разорвана тегами или &nbsp; —
-        # тогда ищем по уже распарсенному тексту карточки.
+
+    # Точное место суммы на карточке: событие «Исковое заявление»
+    # (<div class="b-chrono-item ..."> с
+    # <span class="js-judges-rollover">Исковое заявление</span>), внутри —
+    # <span class="additional-info">«Заявление № б/н от 10.12.2026 .
+    # Сумма исковых требований 106470,21»</span>. Ищем сначала именно там:
+    # у других событий «Заявление» суммы может не быть, и пустое событие
+    # не должно ни ломать поиск, ни подменять сумму другого события.
+    for _item in soup.select('.b-chrono-item'):
+        _judges = _item.select_one('.js-judges-rollover')
+        if _judges is None:
+            continue
+        if 'Исковое заявление' not in _judges.get_text(' ', strip=True):
+            continue
+        _additional = _item.select_one('.additional-info')
+        if _additional is None:
+            continue
+        _match = re.search(
+            r"Сумма исковых требований\s*([\d\s\xa0]+(?:[.,]\d+)?)",
+            _additional.get_text(' ', strip=True), re.IGNORECASE,
+        )
+        if _match:
+            claim_amount = _normalize_to_float(_match.group(1))
+            break
+
+    if claim_amount is None:
+        # Тот же span.additional-info вне именно такого события.
+        for _additional in soup.select('.additional-info'):
+            _match = re.search(
+                r"Сумма исковых требований\s*([\d\s\xa0]+(?:[.,]\d+)?)",
+                _additional.get_text(' ', strip=True), re.IGNORECASE,
+            )
+            if _match:
+                claim_amount = _normalize_to_float(_match.group(1))
+                break
+
+    if claim_amount is None:
         match = re.search(
             r"Сумма исковых требований\s*([\d\s\xa0]+(?:[.,]\d+)?)",
-            soup.get_text(' ', strip=True), re.IGNORECASE,
+            html_text, re.IGNORECASE,
         )
-    if match:
-        claim_amount = _normalize_to_float(match.group(1))
+        if not match:
+            # В сыром HTML сумма может быть разорвана тегами или &nbsp; —
+            # тогда ищем по уже распарсенному тексту карточки.
+            match = re.search(
+                r"Сумма исковых требований\s*([\d\s\xa0]+(?:[.,]\d+)?)",
+                soup.get_text(' ', strip=True), re.IGNORECASE,
+            )
+        if match:
+            claim_amount = _normalize_to_float(match.group(1))
 
     if claim_amount is None:
         # Тот же поиск по тексту карточки, но с необязательным двоеточием

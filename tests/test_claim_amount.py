@@ -99,6 +99,40 @@ class SumIskovykhTrebovaniyTests(unittest.TestCase):
             with self.subTest(html=html):
                 self.assertEqual(self.parse(html)["claim_amount"], 301088.24)
 
+    def test_a60_78372_2026_additional_info_in_chrono_item(self):
+        # А60-78372/2026, карточка 8868eb7f-a7d2-4b12-ac6c-a9aef2ab9856:
+        # сумма — в span.additional-info события «Исковое заявление».
+        # Чужие события (апелляция с чужой суммой, заявление без суммы)
+        # не должны подменять/ломать извлечение.
+        html = """
+        <html><body>
+          <div class="b-chrono-item">
+            <span class="js-judges-rollover">Апелляция</span>
+            <span class="additional-info">Сумма исковых требований 999 999,99</span>
+          </div>
+          <div class="b-chrono-item">
+            <span class="js-judges-rollover">Заявление</span>
+            <span class="additional-info">Заявление № 1 от 01.12.2026</span>
+          </div>
+          <div class="b-chrono-item b-chrono-item-first">
+            <span class="js-judges-rollover">Исковое заявление</span>
+            <span class="additional-info">Заявление № б/н от 10.12.2026 . Сумма исковых требований 106470,21</span>
+          </div>
+        </body></html>
+        """
+        self.assertEqual(self.parse(html)["claim_amount"], 106470.21)
+
+    def test_a60_70632_2026_additional_info_in_chrono_item(self):
+        html = """
+        <html><body>
+          <div class="b-chrono-item">
+            <span class="js-judges-rollover">Исковое заявление</span>
+            <span class="additional-info">Заявление № б/н от 10.11.2026 . Сумма исковых требований 301088,24</span>
+          </div>
+        </body></html>
+        """
+        self.assertEqual(self.parse(html)["claim_amount"], 301088.24)
+
     def test_claimsum_exact_json_regex(self):
         for payload in ('{"ClaimSum": 301088.24}', '{"ClaimSum":301088.24}'):
             with self.subTest(payload=payload):
@@ -196,12 +230,34 @@ class AiSummaryClaimAmountTests(unittest.TestCase):
 
 class FetchClaimAmountTests(unittest.TestCase):
     def setUp(self):
-        self._saved = {k: sys.modules.get(k) for k in ("services", "services.case_details")}
+        self._saved = {
+            k: sys.modules.get(k)
+            for k in ("services", "services.case_details", "services.cases", "services.cookies")
+        }
         self.details = types.ModuleType("services.case_details")
+        self.cases_mod = types.ModuleType("services.cases")
+        self.cookies_mod = types.ModuleType("services.cookies")
+        self.load_cookies_paths = []
+        self.cases_mod.build_cases_request = lambda page=1, count=25: (
+            "https://kad.arbitr.ru/Kad/SearchInstances",
+            {"User-Agent": "UA", "Host": "kad.arbitr.ru"},
+            {"Page": page},
+            {"https": "http://proxy:1234"},
+        )
+
+        def fake_load_cookies(path):
+            self.load_cookies_paths.append(path)
+            return {"session": "x"}
+
+        self.cookies_mod.load_cookies = fake_load_cookies
         services = types.ModuleType("services")
         services.case_details = self.details
+        services.cases = self.cases_mod
+        services.cookies = self.cookies_mod
         sys.modules["services"] = services
         sys.modules["services.case_details"] = self.details
+        sys.modules["services.cases"] = self.cases_mod
+        sys.modules["services.cookies"] = self.cookies_mod
         self.details.fetch_case_html = lambda url, **kw: "<html>card</html>"
         self.ns = functions(
             "core/checker.py", {"_fetch_claim_amount"},
@@ -241,6 +297,73 @@ class FetchClaimAmountTests(unittest.TestCase):
                 self.ns["_fetch_claim_amount"]("/Card/1", ("c", {}, None))
             )
         self.assertTrue(any("claim_amount=None" in line for line in logs.output))
+
+    def test_none_context_is_rebuilt_from_same_cookies_file(self):
+        # Регрессия прод-лога "context=None": _fetch_claim_amount не
+        # должна сдаваться с None, а перестраивает контекст тем же
+        # способом, что и поиск (куки из COOKIES_FILE, headers/proxies
+        # из build_cases_request).
+        self.details.parse_case_details = lambda html: {"claim_amount": 106470.21}
+        ns = functions(
+            "core/checker.py",
+            {"_fetch_claim_amount", "_build_case_details_context"},
+            logger=logging.getLogger(__name__),
+            COOKIES_FILE="/app/enricher/cookies.json",
+        )
+        self.assertEqual(
+            ns["_fetch_claim_amount"]("/Card/8868eb7f-a7d2-4b12-ac6c-a9aef2ab9856", None),
+            "106470.21",
+        )
+        self.assertEqual(self.load_cookies_paths, ["/app/enricher/cookies.json"])
+
+    def test_loop_rebuilds_context_before_card_fetch(self):
+        # check_all_clients: контекст на старте не собрался (None —
+        # кук ещё не было), после поиска он перестраивается перед
+        # карточкой нового дела, а не пробрасывается None в fetch.
+        import random as _random
+        import sqlite3 as _sqlite3
+        from unittest.mock import Mock
+
+        builder_calls = []
+        fetch_ctxs = []
+        ai_claims = []
+
+        def builder():
+            builder_calls.append(1)
+            return ("cookies", {}, None) if len(builder_calls) > 1 else None
+
+        def fake_fetch(url, ctx):
+            fetch_ctxs.append(ctx)
+            return "106470.21" if ctx else None
+
+        def fake_ai(*args):
+            ai_claims.append(args[-1])
+            return "Резюме"
+
+        ns = functions(
+            "core/checker.py", {"check_all_clients", "_case_data_from_row"},
+            Dict=dict, List=list, sqlite3=_sqlite3,
+            DEFAULT_CHECK_TIMEOUT_SECONDS=450,
+            time=SimpleNamespace(monotonic=lambda: 0.0, sleep=Mock()),
+            random=_random, logger=logging.getLogger(__name__),
+            CookieExpiredError=RuntimeError,
+            _build_case_details_context=builder,
+            _fetch_claim_amount=fake_fetch,
+            get_cases_by_client=Mock(return_value=[]),
+            case_exists=lambda *a: False,
+            add_case=Mock(return_value=True),
+            get_ai_summary=fake_ai,
+            get_all_clients=lambda _: [dict(inn="1", name="A")],
+            fetch_cases_by_inn=lambda *a, **kw: [
+                dict(caseNumber="А60-78372/2026", caseUrl="/Card/8868eb7f")
+            ],
+        )
+        results, errors = ns["check_all_clients"](1, timeout_seconds=60)
+        self.assertFalse(errors)
+        self.assertEqual(len(builder_calls), 2)  # старт (None) + ленивый rebuild
+        self.assertEqual(fetch_ctxs, [("cookies", {}, None)])
+        self.assertEqual(results["A"][0]["claim_amount"], "106470.21")
+        self.assertEqual(ai_claims, ["106470.21"])
 
     def test_parse_error_returns_none_not_raise(self):
         def boom(html):
