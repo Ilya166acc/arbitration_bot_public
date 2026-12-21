@@ -63,10 +63,13 @@ def _get_gigachat_client() -> GigaChat:
 
 
 def get_ai_summary(court, plaintiff, defendant, receipt_date,
-                   claim_amount: str | None = None) -> str | None:
+                   claim_amount: str | float | None = None) -> str | None:
     """Возвращает краткое резюме судебного дела от GigaChat или None.
 
-    claim_amount (цена иска) добавляется в промпт только если известна.
+    claim_amount (цена иска, строка или число из карточки дела)
+    добавляется в промпт только если известна; если не известна —
+    цена иска в промпте вообще не упоминается, чтобы модель не
+    писала «цена иска неизвестна».
 
     При любой ошибке (тайм-аут, 429 rate-limit, недоступность сервиса,
     неверные credentials, пустой ответ) возвращает None, а не строку-заглушку:
@@ -76,12 +79,14 @@ def get_ai_summary(court, plaintiff, defendant, receipt_date,
     try:
         giga = _get_gigachat_client()
         claim_part = ""
+        claim_instruction = ""
         if claim_amount is not None and str(claim_amount).strip():
             claim_part = f", Цена иска: {str(claim_amount).strip()}"
+            claim_instruction = " Обязательно укажи цену иска, если она известна."
         prompt = (
             f"Составь краткое резюме (1-2 предложения). Истец: {plaintiff}, "
             f"Ответчик: {defendant}, Суд: {court}, Дата: {receipt_date}"
-            f"{claim_part}. Обязательно укажи цену иска, если она известна. "
+            f"{claim_part}.{claim_instruction} "
             "Верни только текст резюме, без лишних слов."
         )
         response = giga.chat(prompt)
