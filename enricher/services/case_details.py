@@ -1,5 +1,6 @@
 import hashlib
 import io
+import logging
 import re
 
 import requests
@@ -8,16 +9,29 @@ from pdfminer.high_level import extract_text_to_fp
 from pdfminer.layout import LAParams
 from playwright.sync_api import sync_playwright
 
-from services.cases import DEFAULT_TIMEOUT, session
+from services.cases import DEFAULT_TIMEOUT, SSL_VERIFY, session
 from services.cookies import BROWSER_LAUNCH_TIMEOUT_MS, PAGE_TIMEOUT_MS
+
+logger = logging.getLogger(__name__)
 
 
 def fetch_case_html(case_url: str, cookies: dict, headers: dict, proxies: dict,
                     timeout: float | tuple[float, float] | None = None) -> str:
-    """Скачивает страницу дела с тайм-аутом и повторами (см. services.cases)."""
+    """Скачивает страницу дела с тайм-аутом и повторами (см. services.cases).
+
+    verify обязан быть SSL_VERIFY (KAD_CA_BUNDLE), как в поиске
+    (services.cases.fetch_cases_html): без него requests проверяет
+    сертификат kad.arbitr.ru по certifi, а в Docker задан российский
+    CA (KAD_CA_BUNDLE=/usr/local/share/ca-certificates/
+    russian_trusted_root_ca.crt) — проверка падала, карточку скачать
+    не удавалось, и claim_amount оставался None при рабочем поиске.
+    """
     timeout = timeout or DEFAULT_TIMEOUT
+    # globals().get — чтобы функция работала и при AST-извлечении в тестах
+    # без SSL_VERIFY/logger в namespace (тогда verify=True, как раньше).
+    ssl_verify = globals().get("SSL_VERIFY", True)
     try:
-        resp = session.get(case_url, cookies=cookies, headers=headers, proxies=proxies, timeout=timeout)
+        resp = session.get(case_url, cookies=cookies, headers=headers, proxies=proxies, timeout=timeout, verify=ssl_verify)
         resp.raise_for_status()
     except requests.HTTPError as e:
         status = getattr(getattr(e, 'response', None), 'status_code', None)
@@ -27,6 +41,9 @@ def fetch_case_html(case_url: str, cookies: dict, headers: dict, proxies: dict,
             print("----------------------------------------")
             raise RuntimeError("HTTP 451 while fetching case details")
         raise
+    _log = globals().get("logger")
+    if _log is not None:
+        _log.debug("fetch_case_html: %s -> %d байт", case_url, len(resp.text or ""))
     return resp.text
 
 
@@ -108,6 +125,23 @@ def parse_case_details(html: str) -> dict:
         claim_amount = _normalize_to_float(match.group(1))
 
     if claim_amount is None:
+        # Тот же поиск по тексту карточки, но с необязательным двоеточием
+        # после подписи («Сумма исковых требований: 301088,24») — в сыром
+        # HTML подпись и сумма могут быть в разных ячейках/тегах.
+        match = re.search(
+            r"Сумма исковых требований\s*[:\-—]?\s*([\d\s\xa0]+(?:[.,]\d+)?)",
+            soup.get_text(' ', strip=True), re.IGNORECASE,
+        )
+        if match:
+            claim_amount = _normalize_to_float(match.group(1))
+
+    if claim_amount is None:
+        # Fallback: JSON-поле ClaimSum в HTML карточки.
+        claimsum_match = re.search(r'"ClaimSum"\s*:\s*([\d.]+)', html_text)
+        if claimsum_match:
+            claim_amount = _normalize_to_float(claimsum_match.group(1))
+
+    if claim_amount is None:
         # Fallback: числовые поля ClaimSum/claimSum/claim_amount в HTML/JSON.
         for field in ('ClaimSum', 'claimSum', 'claim_amount', 'claimAmount'):
             json_match = re.search(
@@ -124,6 +158,12 @@ def parse_case_details(html: str) -> dict:
     legacy_claim_amount = _extract_claim_amount(soup)
     if claim_amount is None and legacy_claim_amount:
         claim_amount = _normalize_to_float(legacy_claim_amount)
+
+    # Диагностика извлечения (видна при LOG_LEVEL=DEBUG): что именно
+    # parse_case_details вернул по цене иска для этой карточки.
+    _log = globals().get("logger")
+    if _log is not None:
+        _log.debug("parse_case_details: claim_amount=%r", claim_amount)
 
     # Длительность заседания: li.case-dur
     duration = None

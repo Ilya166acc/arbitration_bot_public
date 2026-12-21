@@ -54,6 +54,12 @@ def _fetch_claim_amount(case_url, context) -> str | None:
     логируем предупреждение и возвращаем None.
     """
     if not case_url or context is None:
+        # Раньше эта ветка была молчаливой: по логам было не отличить
+        # «нет контекста (куки/прокси)» от «карточка не распарсилась».
+        logger.warning(
+            "⚠️ Цена иска не получена: case_url=%r, context=%s",
+            case_url, "задан" if context is not None else "None",
+        )
         return None
 
     try:
@@ -67,14 +73,23 @@ def _fetch_claim_amount(case_url, context) -> str | None:
     if url.startswith("/"):
         url = "https://kad.arbitr.ru" + url
 
+    html = ""
+    claim_amount = None
     try:
         html = fetch_case_html(url, cookies=cookies, headers=headers, proxies=proxies)
+        logger.debug(
+            "fetch_case_html(%s): получено %d байт карточки",
+            url, len(html or ""),
+        )
         details = parse_case_details(html) or {}
         # parse_case_details отдаёт float в 'claim_amount' («Сумма
         # исковых требований» с карточки); 'claimAmount' — legacy-ключ.
         claim_amount = details.get("claim_amount")
         if claim_amount is None:
             claim_amount = details.get("claimAmount")
+        logger.debug(
+            "parse_case_details(%s): claim_amount=%r", url, claim_amount
+        )
     except Exception as e:
         logger.warning("⚠️ Не удалось получить цену иска (%s): %s", url, e)
         return None
@@ -82,6 +97,15 @@ def _fetch_claim_amount(case_url, context) -> str | None:
     if claim_amount is not None and str(claim_amount).strip():
         logger.info("  💰 Цена иска (%s): %s", url, claim_amount)
         return str(claim_amount)
+    # Карточка скачалась, но сумма не извлеклась — раньше это было
+    # молчаливое None без следа в логах. Логируем минимум для
+    # диагностики (размер HTML и наличие подписи), сам HTML не пишем.
+    logger.warning(
+        "⚠️ Цена иска не извлечена (%s): claim_amount=None, "
+        "html_len=%d, label_present=%s",
+        url, len(html or ""),
+        "Сумма исковых требований" in (html or "") or "ClaimSum" in (html or ""),
+    )
     return None
 
 
@@ -251,6 +275,12 @@ def check_all_clients(
                 if time.monotonic() <= deadline:
                     case_data["claim_amount"] = _fetch_claim_amount(
                         case_data["url"], details_context
+                    )
+                else:
+                    logger.warning(
+                        "⚠️ Цена иска пропущена по дедлайну проверки (%s): "
+                        "claim_amount остаётся None",
+                        case_number,
                     )
 
                 # AI-резюме нового дела (GigaChat). При недоступности
