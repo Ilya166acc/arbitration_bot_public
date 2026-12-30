@@ -52,6 +52,70 @@ class CookieExpiredError(Exception):
     pass
 
 
+class DdosGuardChallengeError(CookieExpiredError):
+    """DDoS-Guard отдал JS-challenge/заглушку вместо результатов поиска.
+
+    Наследник CookieExpiredError: вызывающий код (core.parser) уже умеет
+    ловить CookieExpiredError и обновлять куки через Playwright, поэтому
+    challenge обрабатывается тем же путём, что и HTTP 451.
+    """
+    pass
+
+
+# Маркеры страницы-проверки DDoS-Guard (и близких антиботов). Страница
+# с этими признаками и без реальной разметки kad.arbitr — не результат
+# поиска, а заглушка: куки challenge не прошли, их надо обновлять.
+DDOS_GUARD_MARKERS = (
+    "ddos-guard", "ddos guard", "ddosguard", "__ddg",
+    "checking your browser", "just a moment", "please wait",
+    "js-challenge", "cf-chl", "проверка браузера",
+    "wait while we verify",
+)
+
+# Маркеры настоящего ответа kad.arbitr.ru. Если они есть, страница —
+# не заглушка, даже если где-то в футере упомянут captcha/challenge.
+REAL_CASE_MARKERS = (
+    "num_case", "b-found-nothing", "documentspagescount",
+    "дела не найдены", "нет результатов",
+)
+
+
+def is_ddos_guard_stub(html: str | None) -> bool:
+    """True, если HTML похож на заглушку DDoS-Guard, а не на ответ KAD.
+
+    Критерии: нет ни одного маркера настоящего ответа kad.arbitr.ru
+    (строки дел / блок «ничего не найдено» / счётчик страниц) И есть
+    хотя бы один маркер JS-challenge («Checking your browser»,
+    «DDoS-Guard», «Please wait», «js-challenge», ...).
+
+    Пустой/None-ответ и валидный пустой JSON ({"rows":[],"totalCount":0})
+    заглушкой НЕ считаются: пустой JSON — легальный «дел нет», а пустой
+    HTML ловится отдельным правилом вызывающего кода (короткий ответ
+    без маркеров). Нестроковый вход (напр. Mock в тестах) не роняем.
+    """
+    if html is None:
+        return False
+    text = html if isinstance(html, str) else str(html)
+    if not text.strip():
+        return False
+    lowered = text.lower()
+    # globals().get с инлайн-fallback: функция извлекается в offline-тестах
+    # без модульных констант в namespace и не должна падать с NameError.
+    real_markers = globals().get("REAL_CASE_MARKERS") or (
+        "num_case", "b-found-nothing", "documentspagescount",
+        "дела не найдены", "нет результатов",
+    )
+    ddos_markers = globals().get("DDOS_GUARD_MARKERS") or (
+        "ddos-guard", "ddos guard", "ddosguard", "__ddg",
+        "checking your browser", "just a moment", "please wait",
+        "js-challenge", "cf-chl", "проверка браузера",
+        "wait while we verify",
+    )
+    if any(marker in lowered for marker in real_markers):
+        return False
+    return any(marker in lowered for marker in ddos_markers)
+
+
 class ProxyConnectionError(RuntimeError):
     """Запрос через настроенный прокси не выполнен."""
 
@@ -140,6 +204,22 @@ def fetch_cases_html(url: str, cookies: dict, headers: dict, payload: dict,
         raise
 
     logger.info(f"Cases response ok: status={resp.status_code} bytes={len(resp.text)}")
+    # HTTP 200 — ещё не значит «результат поиска»: DDoS-Guard при
+    # протухших куках отдаёт короткую JS-challenge-заглушку. Раньше она
+    # молча парсилась в «0 дел». Детектор берём через globals().get:
+    # функция извлекается в offline-тестах без соседних имён.
+    _detector = globals().get("is_ddos_guard_stub")
+    if callable(_detector):
+        try:
+            _is_stub = bool(_detector(resp.text))
+        except Exception:
+            _is_stub = False
+        if _is_stub:
+            _error_cls = globals().get("DdosGuardChallengeError") or CookieExpiredError
+            raise _error_cls(
+                "DDoS-Guard вернул заглушку вместо результатов "
+                "SearchInstances (куки протухли/challenge не пройден)"
+            )
     return resp.text
 
 
@@ -276,6 +356,12 @@ def get_cases(cookies_file: str, page: int = 1, count: int = 25,
     
     logger.info("Fetching cases HTML")
     html = fetch_cases_html(search_url, cookies_dict, headers, payload, proxies)
+    # Страховка на случай, если fetch_cases_html заменили/обошли:
+    # ничего не парсим из заглушки — это повод обновить куки, а не «0 дел».
+    if is_ddos_guard_stub(html):
+        raise DdosGuardChallengeError(
+            "DDoS-Guard вернул заглушку вместо результатов SearchInstances"
+        )
     rows = parse_cases(html)
     pages_count = parse_pages_count(html)
     logger.info(f"Pages count detected: {pages_count}")
