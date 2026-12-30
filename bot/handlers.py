@@ -94,6 +94,85 @@ def is_valid_inn(inn: str) -> bool:
     )
 
 
+def _run_health_checks() -> list[str]:
+    """Синхронная диагностика KAD: прокси, файл кук, валидность кук.
+
+    Возвращает человекочитаемые строки (без HTML — экранирует вызывающий
+    код). Никаких автоматических исправлений: это диагностика, куки при
+    необходимости обновит ближайший /check. Импорты ленивые, чтобы
+    функция работала и при извлечении в offline-тестах с подменой модулей.
+    """
+    lines: list[str] = []
+
+    # --- Прокси (только masked-сервер, без credentials) ---
+    proxy_url = None
+    parse_proxy_url = None
+    redact_proxy_error = None
+    try:
+        from config import PROXY_URL
+        from core.proxy import parse_proxy_url as _parse_proxy_url
+        from core.proxy import redact_proxy_error as _redact_proxy_error
+
+        proxy_url = PROXY_URL
+        parse_proxy_url = _parse_proxy_url
+        redact_proxy_error = _redact_proxy_error
+        proxy_settings = parse_proxy_url(proxy_url)
+        if proxy_settings is not None:
+            lines.append(f"Прокси: настроен ({proxy_settings.server})")
+        else:
+            lines.append("Прокси: не задан (прямое соединение)")
+    except Exception as e:
+        # ProxyConfigError не содержит credentials (см. core/proxy.py).
+        lines.append(f"Прокси: ОШИБКА КОНФИГУРАЦИИ — {e}")
+
+    def _safe(error: object) -> str:
+        text = redact_proxy_error(error, proxy_url) if redact_proxy_error else str(error)
+        return text[:200]
+
+    # --- Файл кук ---
+    cookies: dict = {}
+    cookies_loaded = False
+    try:
+        from core.parser import COOKIES_FILE
+        from services.cookies import load_cookies
+
+        if os.path.exists(COOKIES_FILE):
+            cookies = load_cookies(COOKIES_FILE) or {}
+            cookies_loaded = True
+            lines.append(f"Куки: файл найден, ключей: {len(cookies)}")
+        else:
+            lines.append(f"Куки: файл отсутствует ({COOKIES_FILE}) — создастся при /check")
+    except Exception as e:
+        lines.append(f"Куки: не удалось прочитать — {type(e).__name__}: {_safe(e)}")
+
+    # --- Валидность кук: один поисковый запрос без автоматического refresh ---
+    if cookies_loaded and cookies:
+        try:
+            from services.cases import build_cases_request, fetch_cases_html
+
+            search_url, headers, payload, proxies = build_cases_request(
+                page=1, count=1, sides=[]
+            )
+            fetch_cases_html(search_url, cookies, headers, payload, proxies)
+            lines.append("Куки: валидны (SearchInstances ответил, заглушки нет)")
+        except Exception as e:
+            name = type(e).__name__
+            message = str(e)
+            if "451" in message or "CookieExpired" in name or "DdosGuard" in name:
+                lines.append(
+                    "Куки: ПРОТУХЛИ или сайт отдаёт заглушку DDoS-Guard "
+                    "(451/challenge) — ближайший /check обновит их автоматически"
+                )
+            elif "Proxy" in name or "407" in message:
+                lines.append(f"Прокси: ОШИБКА ПОДКЛЮЧЕНИЯ — {_safe(e)}")
+            else:
+                lines.append(f"Куки: не удалось проверить ({name}: {_safe(e)})")
+    elif cookies_loaded:
+        lines.append("Куки: файл пустой — валидность не проверялась, обновятся при /check")
+
+    return lines
+
+
 router = Router()
 MAX_MESSAGE_LENGTH = 3800
 
@@ -197,6 +276,7 @@ async def cmd_start(message: Message):
         "• /add — добавить клиента\n"
         "• /clients — показать список клиентов\n"
         "• /check — запустить проверку вручную\n"
+        "• /health — проверить прокси и куки (диагностика)\n"
         "• /report — прислать последний отчёт\n"
         "• /help — справка\n\n"
         "Проверки запускаются автоматически по расписанию.",
@@ -215,10 +295,25 @@ async def cmd_help(message: Message):
         "/load — загрузить клиентов из CSV\n"
         "/check — только новые дела (за 30 дней)\n"
         "/check <code>&lt;N&gt;</code> — все дела за последние N дней\n"
+        "/health — диагностика: прокси, куки, доступность kad.arbitr.ru\n"
         "/report — последний отчёт\n"
         "/help — эта справка",
         parse_mode="HTML"
     )
+
+
+@router.message(Command("health"))
+async def cmd_health(message: Message):
+    await message.answer("🩺 Проверяю прокси, куки и доступность kad.arbitr.ru...")
+    try:
+        lines = await asyncio.to_thread(_run_health_checks)
+    except Exception as e:
+        logger.exception("Ошибка /health проверки")
+        lines = [f"Не удалось выполнить проверку: {e}"]
+    text = "🩺 <b>Состояние kad.arbitr.ru</b>\n\n" + "\n".join(
+        f"• {html_value(line)}" for line in lines
+    )
+    await message.answer(text, parse_mode="HTML")
 
 
 @router.message(Command("clients"))

@@ -42,7 +42,13 @@ CHECK_MINUTE = 0
 
 # === Тайм-ауты (для медленных прокси) ===
 # Сколько секунд ждать обновления кук, прежде чем считать попытку неудачной.
-COOKIE_REFRESH_TIMEOUT = int(os.getenv("COOKIE_REFRESH_TIMEOUT", "120"))
+# Должно превышать сумму внутренних капов Playwright (~165 c: запуск 30 +
+# goto 60 + ожидание сброса DDoS-Guard challenge 60 + действия), иначе
+# родительский тайм-аут убивает браузер посреди легитимного wait
+# (симптом прода: «refresh_cookies timeout after 120 s»).
+# Значение синхронизировано с дефолтом в core/parser.py; если переменная
+# задана в .env, она должна быть не меньше 180.
+COOKIE_REFRESH_TIMEOUT = int(os.getenv("COOKIE_REFRESH_TIMEOUT", "180"))
 
 # === GigaChat ===
 GIGACHAT_MODEL = "GigaChat"  # Lite-версия, бесплатная

@@ -36,12 +36,27 @@ COOKIES_FILE = os.path.join(ENRICHER_DIR, "cookies.json")
 
 # Жёсткий лимит на обновление кук: дольше ждать бессмысленно,
 # дальше начинается зависание бота (инцидент: >10 часов ожидания).
-COOKIE_REFRESH_TIMEOUT = float(os.getenv("COOKIE_REFRESH_TIMEOUT", "60"))
+# Бюджет обязан превышать сумму внутренних капов Playwright
+# (enricher/services/cookies.py: запуск 30 c + goto 60 c + ожидание
+# сброса DDoS-Guard challenge 60 c + действия ~15 c ≈ 165 c).
+# Раньше здесь было 60 c (а в config.py — 120 c): внутренний путь
+# браузера легитимно не укладывался в бюджет, и процесс убивался
+# ровно по внешнему тайм-ауту (симптом «120 секунд» в проде).
+# Значения по умолчанию в parser.py и config.py теперь одинаковы (180);
+# если COOKIE_REFRESH_TIMEOUT задан в .env — он должен быть >= 180.
+COOKIE_REFRESH_TIMEOUT = float(os.getenv("COOKIE_REFRESH_TIMEOUT", "180"))
+# Пауза перед единственным повтором refresh_cookies после тайм-аута:
+# даём прокси/сайту и остаткам предыдущего Chromium разойтись.
+COOKIE_REFRESH_RETRY_DELAY_SECONDS = float(
+    os.getenv("COOKIE_REFRESH_RETRY_DELAY_SECONDS", "10")
+)
 PROCESS_TERMINATE_GRACE_SECONDS = 3.0
 
 from config import PROXY_URL
 from core.proxy import parse_proxy_url, redact_proxy_error
-from services.cases import get_cases, CookieExpiredError  # type: ignore
+from services.cases import (  # type: ignore
+    get_cases, CookieExpiredError, DdosGuardChallengeError, is_ddos_guard_stub,
+)
 from services.cookies import get_cookies_via_browser, save_cookies  # type: ignore
 
 
@@ -191,30 +206,54 @@ def _terminate_process(proc) -> None:
             pass
 
 
-def refresh_cookies(timeout: float | None = None) -> None:
+def refresh_cookies(timeout: float | None = None, _is_retry: bool = False) -> None:
     """Обновляет cookies.json через Playwright в отдельном процессе с жёстким тайм-аутом.
 
     Работает в дочернем daemon-процессе `multiprocessing.Process`: если
     Playwright зависает дольше `timeout` секунд, процесс принудительно
     убивается через `proc.terminate()` / `proc.kill()`, а `_refresh_guard`
     гарантированно освобождается в блоке `finally` основного потока.
+
+    При CookieRefreshTimeout (родительский бюджет исчерпан) делается
+    ровно один повтор после паузы COOKIE_REFRESH_RETRY_DELAY_SECONDS:
+    тайм-аут на границе бюджетов (запуск+goto+challenge) — самая частая
+    причина «куки не обновились», и свежая попытка нередко проходит.
+    Повтор — рекурсивный вызов с _is_retry=True ПОСЛЕ освобождения
+    _refresh_guard в finally, иначе второй вызов сам упрётся в guard.
+    CookieRefreshError (явная ошибка воркера: прокси 407, пустые куки,
+    challenge не сбросился) НЕ повторяется — причина не в бюджете.
     """
     timeout = COOKIE_REFRESH_TIMEOUT if timeout is None else timeout
     proxy_settings = parse_proxy_url(PROXY_URL)
     proxy = proxy_settings.as_playwright() if proxy_settings else None
+    # Маскированный сервер прокси для логов/исключений (без credentials:
+    # proxy_settings.server не содержит логина/пароля).
+    proxy_label = proxy_settings.server if proxy_settings else "нет (прямое соединение)"
 
     proc = None
     parent_conn = None
     child_conn = None
-
-    if not _refresh_guard.acquire(blocking=False):
-        raise CookieRefreshTimeout(
-            "Предыдущая попытка обновления кук всё ещё не завершилась"
-        )
+    _guard_acquired = False
+    _timeout_error: CookieRefreshTimeout | None = None
 
     try:
-        logger.info("🔁 Обновляю куки через Playwright (тайм-аут %.0f с)...", timeout)
+        if not _refresh_guard.acquire(blocking=False):
+            raise CookieRefreshTimeout(
+                "Предыдущая попытка обновления кук всё ещё не завершилась"
+            )
+        _guard_acquired = True
+
+        logger.info(
+            "🔁 Обновляю куки через Playwright (тайм-аут %.0f с, прокси: %s)...",
+            timeout, proxy_label,
+        )
         is_windows = platform.system() == "Windows"
+        # По умолчанию headless=True на любой ОС (серверу дисплей не нужен).
+        # Headed-режим — только явная отладка: HEADLESS=false в окружении.
+        _headless_env = os.getenv("HEADLESS", "true").strip().lower()
+        headless = _headless_env not in ("0", "false", "no")
+        # Offscreen-окно имеет смысл только для headed-запуска на Windows.
+        offscreen = (not headless) and is_windows
 
         # Используем 'spawn', чтобы избежать дедлоков fork() в многопоточном
         # процессе (asyncio + asyncio.to_thread) на Linux и одинаково работать
@@ -225,8 +264,8 @@ def refresh_cookies(timeout: float | None = None) -> None:
             target=_refresh_worker,
             args=(
                 child_conn,
-                not is_windows,  # На Linux будет True
-                is_windows,      # На Windows будет True
+                headless,
+                offscreen,
                 proxy,
             ),
             name="cookie-refresh",
@@ -241,14 +280,17 @@ def refresh_cookies(timeout: float | None = None) -> None:
         ready = wait_connections([parent_conn, proc.sentinel], timeout=timeout)
         if not ready:
             logger.critical(
-                "⛔ Playwright не уложился в %.0f с — принудительно завершаю процесс (pid=%s).",
+                "⛔ Playwright не уложился в %.0f с — принудительно завершаю "
+                "процесс (pid=%s, прокси: %s).",
                 timeout,
                 proc.pid,
+                proxy_label,
             )
             _terminate_process(proc)
             proc = None
             raise CookieRefreshTimeout(
-                f"Обновление кук через Playwright не завершилось за {timeout:.0f} с"
+                f"Обновление кук через Playwright не завершилось за "
+                f"{timeout:.0f} с (прокси: {proxy_label})"
             )
 
         result = None
@@ -313,6 +355,11 @@ def refresh_cookies(timeout: float | None = None) -> None:
 
         save_cookies(COOKIES_FILE, data)
         logger.info("✅ Куки обновлены: %d шт.", len(cookies))
+    except CookieRefreshTimeout as exc:
+        # Не пробрасываем сразу: сначала finally освободит _refresh_guard,
+        # и только потом (ниже) решим про повтор. CookieRefreshError сюда
+        # не попадает и пробрасывается как раньше.
+        _timeout_error = exc
     finally:
         try:
             for conn in (child_conn, parent_conn):
@@ -323,7 +370,25 @@ def refresh_cookies(timeout: float | None = None) -> None:
                         pass
             _terminate_process(proc)
         finally:
-            _refresh_guard.release()
+            if _guard_acquired:
+                _refresh_guard.release()
+
+    if _timeout_error is not None:
+        if _is_retry:
+            raise _timeout_error
+        # В offline-тестах, извлекающих функцию без модуля, глобальной
+        # константы может не быть — тогда повтор без паузы (globals().get),
+        # в проде значение всегда задано на уровне модуля.
+        _retry_delay = globals().get("COOKIE_REFRESH_RETRY_DELAY_SECONDS", 0) or 0
+        logger.error(
+            "❌ Обновление кук не уложилось в тайм-аут (прокси: %s) — "
+            "повторная попытка через %.0f с...",
+            proxy_label, float(_retry_delay),
+        )
+        _time_mod = globals().get("time")
+        if _retry_delay and _time_mod is not None:
+            _time_mod.sleep(float(_retry_delay))
+        return refresh_cookies(timeout, _is_retry=True)
 
 
 def fetch_cases_by_inn(inn: str, days_back: int = 30, cookies_file: str = COOKIES_FILE,
@@ -343,23 +408,39 @@ def fetch_cases_by_inn(inn: str, days_back: int = 30, cookies_file: str = COOKIE
                 date_from=date_from, date_to=date_to, include_html=True
             )
             if not rows:
-                # ⚠️ Пустой rows может означать три вещи:
-                # 1) дел реально нет (нормально),
-                # 2) DDoS-Guard вернул заглушку (аномалия → надо обновить куки),
-                # 3) пришёл пустой JSON {"rows":[],"totalCount":0} (нормально).
-                # Различаем по ЯВНЫМ маркерам, а не по длине ответа.
-                html_lower = (html or "").lower()
+                # ⚠️ Пустой rows может означать:
+                # 1) дел реально нет (маркеры «ничего не найдено» или
+                #    валидный пустой JSON) — нормально;
+                # 2) DDoS-Guard вернул JS-challenge-заглушку (200-й stub
+                #    вида «Checking your browser», в проде ~241 б.) —
+                #    аномалия, куки надо обновить;
+                # 3) короткий (<500 б.) ответ вообще без маркеров дел —
+                #    тоже подозрительная заглушка, а не «0 дел».
+                # Раньше случай (3) между 50 и 500 байтами молча давал
+                # «0 дел», а в списке маркеров не было please wait/js-challenge.
+                html_text = html or ""
+                html_lower = html_text.lower()
 
-                # Явные маркеры блокировки DDoS-Guard / Cloudflare / антибота.
-                # Они присутствуют даже в самой короткой заглушке.
-                ddos_markers = (
-                    "ddos-guard", "__ddg", "ddos guard", "ddosguard",
-                    "cf-chl", "checking your browser", "just a moment",
-                    "проверка браузера", "доступ ограничен", "captcha",
-                )
-                if any(m in html_lower for m in ddos_markers):
-                    raise CookieExpiredError(
-                        "DDoS-Guard вернул страницу проверки вместо результатов поиска"
+                # Детектор заглушки живёт в services.cases; через
+                # globals().get — функция извлекается в тестах без него.
+                _detector = globals().get("is_ddos_guard_stub")
+                if callable(_detector):
+                    try:
+                        _is_stub = bool(_detector(html_text))
+                    except Exception:
+                        _is_stub = False
+                else:
+                    _is_stub = any(m in html_lower for m in (
+                        "ddos-guard", "__ddg", "ddos guard", "ddosguard",
+                        "cf-chl", "checking your browser", "just a moment",
+                        "please wait", "js-challenge",
+                        "проверка браузера", "доступ ограничен", "captcha",
+                    ))
+                _error_cls = globals().get("DdosGuardChallengeError") or CookieExpiredError
+                if _is_stub:
+                    raise _error_cls(
+                        "DDoS-Guard вернул страницу проверки вместо "
+                        "результатов поиска"
                     )
 
                 # Явные маркеры «дел нет» от самого kad.arbitr.
@@ -372,13 +453,15 @@ def fetch_cases_by_inn(inn: str, days_back: int = 30, cookies_file: str = COOKIE
                 )
                 is_legit_empty = any(m in html_lower for m in empty_markers)
 
-                # Пустой JSON-ответ от API: {"rows":[],"totalCount":0}
-                # Именно это, судя по логу (bytes=241), и приходит от kad.arbitr.
-                if not is_legit_empty and html:
-                    stripped = html.strip()
-                    if stripped.startswith("{") and stripped.endswith("}"):
+                # Пустой JSON-ответ от API: {"rows":[],"totalCount":0} —
+                # легальное «дел нет» (в логе тоже ~241 б., но это
+                # машиночитаемый ответ, а не HTML-заглушка).
+                if not is_legit_empty and html_text:
+                    stripped = html_text.strip()
+                    _json_mod = globals().get("json")
+                    if _json_mod is not None and stripped.startswith("{") and stripped.endswith("}"):
                         try:
-                            data = json.loads(stripped)
+                            data = _json_mod.loads(stripped)
                             if isinstance(data, dict):
                                 if data.get("rows") == [] or data.get("totalCount") == 0:
                                     is_legit_empty = True
@@ -387,12 +470,16 @@ def fetch_cases_by_inn(inn: str, days_back: int = 30, cookies_file: str = COOKIE
 
                 if is_legit_empty:
                     logger.info("ℹ️ По ИНН %s дел не найдено (подтверждено маркерами сайта)", inn)
-                elif not html or len((html or "").strip()) < 50:
-                    # Совсем пустой ответ (< 50 байт) — это точно аномалия,
-                    # а не «дел нет». Порог 50 — только для отлова совсем пустого
-                    # тела, а не для «короткого, но валидного» ответа.
-                    raise CookieExpiredError(
-                        "Пустой ответ от сервера — возможно, блокировка DDoS-Guard"
+                elif len(html_text.strip()) < 500:
+                    # Короткий ответ без маркеров дел и без валидного
+                    # пустого JSON: настоящая страница поиска KAD так
+                    # не выглядит. Это stub (в т.ч. ~241 б. из прод-лога)
+                    # или обрезанный ответ — обновляем куки и повторяем,
+                    # а не сообщаем пользователю «0 дел».
+                    raise _error_cls(
+                        "Короткий пустой ответ SearchInstances "
+                        f"({len(html_text.strip())} б.) без маркеров дел — "
+                        "вероятно, заглушка DDoS-Guard"
                     )
                 else:
                     # Контент есть, но явных маркеров нет — не роняем проверку,
@@ -401,7 +488,7 @@ def fetch_cases_by_inn(inn: str, days_back: int = 30, cookies_file: str = COOKIE
                     logger.warning(
                         "⚠️ По ИНН %s пустой результат без явных маркеров. "
                         "Первые 200 символов ответа: %r",
-                        inn, (html or "")[:200],
+                        inn, html_text[:200],
                     )
             all_cases.extend(rows)
 

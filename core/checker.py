@@ -6,7 +6,7 @@ import time
 from typing import List, Dict
 
 from database.db import get_all_clients, get_cases_by_client, case_exists, add_case
-from core.parser import COOKIES_FILE, fetch_cases_by_inn, CookieExpiredError
+from core.parser import COOKIES_FILE, fetch_cases_by_inn, refresh_cookies, CookieExpiredError
 from core.ai_summarizer import get_ai_summary
 
 logger = logging.getLogger(__name__)
@@ -81,11 +81,14 @@ def _build_case_details_context():
     return cookies, headers, proxies
 
 
-def _fetch_claim_amount(case_url, context) -> str | None:
+def _fetch_claim_amount(case_url, context, _allow_cookie_refresh: bool = True) -> str | None:
     """Достаёт «Цену иска» из карточки дела.
 
-    Любая ошибка (сеть, 451, разметка) не должна ломать обработку дела:
-    логируем предупреждение и возвращаем None.
+    Любая ошибка (сеть, разметка) не должна ломать обработку дела:
+    логируем предупреждение и возвращаем None. Исключение — HTTP 451:
+    это протухшие куки, поэтому один раз обновляем их через
+    refresh_cookies(), перестраиваем контекст из свежего cookies.json
+    и повторяем запрос карточки; если и повтор не помог — None.
     """
     import re as _re
 
@@ -193,6 +196,64 @@ def _fetch_claim_amount(case_url, context) -> str | None:
                             url, e,
                         )
     except Exception as e:
+        # HTTP 451 с карточки — протухшие куки. Поиск мог при этом уже
+        # отработать (куки протухли между поиском и карточкой), а раньше
+        # цена иска просто оставалась None, и КАЖДОЕ следующее дело снова
+        # получало тот же мёртвый контекст и свой 451. Теперь: один раз
+        # обновляем куки, перестраиваем контекст и повторяем запрос.
+        # refresh_cookies/билдер берём через globals().get — функция
+        # извлекается в offline-тестах без этих имён в namespace.
+        if "451" in str(e) and _allow_cookie_refresh:
+            refresher = globals().get("refresh_cookies")
+            if callable(refresher):
+                logger.warning(
+                    "⚠️ HTTP 451 на карточке дела (%s) — обновляю куки "
+                    "и повторяю запрос цены иска...",
+                    url,
+                )
+                try:
+                    refresher()
+                except Exception as refresh_exc:
+                    logger.warning(
+                        "⚠️ Не удалось обновить куки после HTTP 451 (%s): "
+                        "%s — цена иска для дела пропускается",
+                        url, refresh_exc,
+                    )
+                    return None
+                rebuilt_context = None
+                builder = globals().get("_build_case_details_context")
+                if callable(builder):
+                    try:
+                        rebuilt_context = builder()
+                    except Exception as build_exc:
+                        logger.warning(
+                            "⚠️ Перестройка контекста после обновления кук "
+                            "не удалась (%s): %s",
+                            url, build_exc,
+                        )
+                if rebuilt_context is not None:
+                    # Best-effort: обновить dict кук вызывающего кода
+                    # (details_context в check_all_clients) на месте,
+                    # чтобы следующие дела не ходили со старыми куками.
+                    try:
+                        if isinstance(context[0], dict) and isinstance(rebuilt_context[0], dict):
+                            context[0].update(rebuilt_context[0])
+                    except Exception:
+                        pass
+                    return _fetch_claim_amount(
+                        case_url, rebuilt_context, _allow_cookie_refresh=False
+                    )
+                # Билдер недоступен (offline-среда): повторяем с прежним
+                # контекстом — хуже не будет (второй 451 даст ветка ниже).
+                return _fetch_claim_amount(
+                    case_url, context, _allow_cookie_refresh=False
+                )
+            logger.warning(
+                "⚠️ HTTP 451 на карточке дела (%s), refresh_cookies "
+                "недоступен — цена иска пропускается: %s",
+                url, e,
+            )
+            return None
         logger.warning("⚠️ Не удалось получить цену иска (%s): %s", url, e)
         return None
 
